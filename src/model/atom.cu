@@ -2,36 +2,201 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
-The class defining the simulation box.
+Major contributors:
+  Zheyong Fan: Initial implementation.
 ------------------------------------------------------------------------------*/
 
 #include "atom.cuh"
 #include "box.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 
-int Atom::number_of_type(std::string& symbol)
+const std::map<std::string, double> MASS_TABLE{
+  {"H", 1.0080000000},
+  {"He", 4.0026020000},
+  {"Li", 6.9400000000},
+  {"Be", 9.0121831000},
+  {"B", 10.8100000000},
+  {"C", 12.0110000000},
+  {"N", 14.0070000000},
+  {"O", 15.9990000000},
+  {"F", 18.9984031630},
+  {"Ne", 20.1797000000},
+  {"Na", 22.9897692800},
+  {"Mg", 24.3050000000},
+  {"Al", 26.9815385000},
+  {"Si", 28.0850000000},
+  {"P", 30.9737619980},
+  {"S", 32.0600000000},
+  {"Cl", 35.4500000000},
+  {"Ar", 39.9480000000},
+  {"K", 39.0983000000},
+  {"Ca", 40.0780000000},
+  {"Sc", 44.9559080000},
+  {"Ti", 47.8670000000},
+  {"V", 50.9415000000},
+  {"Cr", 51.9961000000},
+  {"Mn", 54.9380440000},
+  {"Fe", 55.8450000000},
+  {"Co", 58.9331940000},
+  {"Ni", 58.6934000000},
+  {"Cu", 63.5460000000},
+  {"Zn", 65.3800000000},
+  {"Ga", 69.7230000000},
+  {"Ge", 72.6300000000},
+  {"As", 74.9215950000},
+  {"Se", 78.9710000000},
+  {"Br", 79.9040000000},
+  {"Kr", 83.7980000000},
+  {"Rb", 85.4678000000},
+  {"Sr", 87.6200000000},
+  {"Y", 88.9058400000},
+  {"Zr", 91.2240000000},
+  {"Nb", 92.9063700000},
+  {"Mo", 95.9500000000},
+  {"Tc", 98},
+  {"Ru", 101.0700000000},
+  {"Rh", 102.9055000000},
+  {"Pd", 106.4200000000},
+  {"Ag", 107.8682000000},
+  {"Cd", 112.4140000000},
+  {"In", 114.8180000000},
+  {"Sn", 118.7100000000},
+  {"Sb", 121.7600000000},
+  {"Te", 127.6000000000},
+  {"I", 126.9044700000},
+  {"Xe", 131.2930000000},
+  {"Cs", 132.9054519600},
+  {"Ba", 137.3270000000},
+  {"La", 138.9054700000},
+  {"Ce", 140.1160000000},
+  {"Pr", 140.9076600000},
+  {"Nd", 144.2420000000},
+  {"Pm", 145},
+  {"Sm", 150.3600000000},
+  {"Eu", 151.9640000000},
+  {"Gd", 157.2500000000},
+  {"Tb", 158.9253500000},
+  {"Dy", 162.5000000000},
+  {"Ho", 164.9303300000},
+  {"Er", 167.2590000000},
+  {"Tm", 168.9342200000},
+  {"Yb", 173.0450000000},
+  {"Lu", 174.9668000000},
+  {"Hf", 178.4900000000},
+  {"Ta", 180.9478800000},
+  {"W", 183.8400000000},
+  {"Re", 186.2070000000},
+  {"Os", 190.2300000000},
+  {"Ir", 192.2170000000},
+  {"Pt", 195.0840000000},
+  {"Au", 196.9665690000},
+  {"Hg", 200.5920000000},
+  {"Tl", 204.3800000000},
+  {"Pb", 207.2000000000},
+  {"Bi", 208.9804000000},
+  {"Po", 210},
+  {"At", 210},
+  {"Rn", 222},
+  {"Fr", 223},
+  {"Ra", 226},
+  {"Ac", 227},
+  {"Th", 232.0377000000},
+  {"Pa", 231.0358800000},
+  {"U", 238.0289100000},
+  {"Np", 237},
+  {"Pu", 244},
+  {"Am", 243},
+  {"Cm", 247},
+  {"Bk", 247},
+  {"Cf", 251},
+  {"Es", 252},
+  {"Fm", 257},
+  {"Md", 258},
+  {"No", 259},
+  {"Lr", 262}};
+
+double Atom::default_mass(const std::string& symbol)
 {
-  int sum = 0;
-  for (int i = 0; i < number_of_atoms; i++) {
-    if (cpu_atom_symbol[i] == symbol)
-      sum++;
+  const auto it = MASS_TABLE.find(symbol);
+  if (it == MASS_TABLE.end()) {
+    const auto message =
+      "No default mass for atom symbol " + symbol + ". Specify the atom mass explicitly.";
+    PRINT_INPUT_ERROR(message.c_str());
   }
-  return sum;
+  return it->second;
+}
+
+int Atom::get_type(const std::string& symbol) const
+{
+  for (int t = 0; t < static_cast<int>(type_symbols.size()); ++t) {
+    if (type_symbols[t] == symbol) {
+      return t;
+    }
+  }
+  return -1;
+}
+
+std::vector<int> Atom::map_types(const std::vector<std::string>& symbols) const
+{
+  std::vector<int> type_map(type_symbols.size(), -1);
+  for (size_t t = 0; t < type_symbols.size(); ++t) {
+    const auto it = std::find(symbols.begin(), symbols.end(), type_symbols[t]);
+    if (it != symbols.end()) {
+      type_map[t] = static_cast<int>(it - symbols.begin());
+    }
+  }
+  std::vector<int> mapped_types(cpu_type.size());
+  for (size_t n = 0; n < cpu_type.size(); ++n) {
+    mapped_types[n] = type_map[cpu_type[n]];
+  }
+  return mapped_types;
+}
+
+int Atom::number_of_type(const std::string& symbol) const
+{
+  const int type_index = get_type(symbol);
+  if (type_index < 0) {
+    return 0;
+  }
+  return cpu_type_size[type_index];
+}
+
+void Atom::update_type_size()
+{
+  cpu_type_size.assign(type_symbols.size(), 0);
+  for (const int type : cpu_type) {
+    ++cpu_type_size[type];
+  }
+}
+
+void Atom::print_type_size() const
+{
+  const int number_of_types = static_cast<int>(type_symbols.size());
+  if (number_of_types == 1) {
+    printf("There is only one atom type.\n");
+  } else {
+    printf("There are %d atom types.\n", number_of_types);
+  }
+  for (int t = 0; t < number_of_types; ++t) {
+    printf("    %d atoms of type %d.\n", cpu_type_size[t], t);
+  }
 }
 
 static __global__ void gpu_update_unwrapped_position(
@@ -46,22 +211,21 @@ static __global__ void gpu_update_unwrapped_position(
     const int ix = image[n];
     const int iy = image[n + number_of_atoms];
     const int iz = image[n + number_of_atoms * 2];
-    unwrapped_position[n] =
-      position[n] + box.cpu_h[0] * ix + box.cpu_h[1] * iy + box.cpu_h[2] * iz;
+    unwrapped_position[n] = position[n] + box.cpu_h[0] * ix + box.cpu_h[1] * iy + box.cpu_h[2] * iz;
     unwrapped_position[n + number_of_atoms] =
       position[n + number_of_atoms] + box.cpu_h[3] * ix + box.cpu_h[4] * iy + box.cpu_h[5] * iz;
     unwrapped_position[n + number_of_atoms * 2] =
-      position[n + number_of_atoms * 2] +
-      box.cpu_h[6] * ix + box.cpu_h[7] * iy + box.cpu_h[8] * iz;
+      position[n + number_of_atoms * 2] + box.cpu_h[6] * ix + box.cpu_h[7] * iy + box.cpu_h[8] * iz;
   }
 }
 
 void Atom::enable_unwrapped_position()
 {
-  if (unwrapped_position.size() < number_of_atoms * 3) {
-    unwrapped_position.resize(number_of_atoms * 3);
+  const size_t required_size = 3 * static_cast<size_t>(number_of_atoms);
+  if (unwrapped_position.size() < required_size) {
+    unwrapped_position.resize(required_size);
     unwrapped_position.copy_from_device(position_per_atom.data());
-    position_image.resize(number_of_atoms * 3, 0);
+    position_image.resize(required_size, 0);
   }
 }
 

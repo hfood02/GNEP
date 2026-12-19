@@ -2,15 +2,15 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
@@ -223,15 +223,7 @@ static __global__ void gpu_langevin_region(
           source_cmax)) {
       c2 = c2_source;
     } else if (is_in_region(
-                 sa,
-                 sb,
-                 sc,
-                 sink_amin,
-                 sink_amax,
-                 sink_bmin,
-                 sink_bmax,
-                 sink_cmin,
-                 sink_cmax)) {
+                 sa, sb, sc, sink_amin, sink_amax, sink_bmin, sink_bmax, sink_cmin, sink_cmax)) {
       c2 = c2_sink;
     } else {
       return;
@@ -262,11 +254,11 @@ static __global__ void find_ke(
   int bid = blockIdx.x;
   int group_size = g_group_size[bid];
   int offset = g_group_size_sum[bid];
-  int number_of_patches = (group_size - 1) / 512 + 1;
+  int number_of_batches = (group_size - 1) / 512 + 1;
   __shared__ double s_ke[512]; // relative kinetic energy
   s_ke[tid] = 0.0;
-  for (int patch = 0; patch < number_of_patches; ++patch) {
-    int n = tid + patch * 512;
+  for (int batch = 0; batch < number_of_batches; ++batch) {
+    int n = tid + batch * 512;
     if (n < group_size) {
       int index = g_group_contents[offset + n];
       double mass = g_mass[index];
@@ -315,41 +307,25 @@ static __global__ void find_ke_region(
   const double* g_vz,
   double* g_ke)
 {
-  //<<<2, 512>>>
+  //<<<dim3(number_of_blocks, 2), 512>>>
   int tid = threadIdx.x;
-  int bid = blockIdx.x;
-  int number_of_patches = (N - 1) / 512 + 1;
+  int bid = blockIdx.y;
+  int number_of_batches = (N - 1) / (512 * gridDim.x) + 1;
   __shared__ double s_ke[512];
   s_ke[tid] = 0.0;
 
-  for (int patch = 0; patch < number_of_patches; ++patch) {
-    int n = tid + patch * 512;
+  for (int batch = 0; batch < number_of_batches; ++batch) {
+    int n = tid + (blockIdx.x + batch * gridDim.x) * 512;
     if (n < N) {
       double sa, sb, sc;
       get_fractional_position(box, g_x[n], g_y[n], g_z[n], sa, sb, sc);
       bool in_region;
       if (bid == 0) {
         in_region = is_in_region(
-          sa,
-          sb,
-          sc,
-          source_amin,
-          source_amax,
-          source_bmin,
-          source_bmax,
-          source_cmin,
-          source_cmax);
+          sa, sb, sc, source_amin, source_amax, source_bmin, source_bmax, source_cmin, source_cmax);
       } else {
         in_region = is_in_region(
-          sa,
-          sb,
-          sc,
-          sink_amin,
-          sink_amax,
-          sink_bmin,
-          sink_bmax,
-          sink_cmin,
-          sink_cmax);
+          sa, sb, sc, sink_amin, sink_amax, sink_bmin, sink_bmax, sink_cmin, sink_cmax);
       }
       if (in_region) {
         double mass = g_mass[n];
@@ -370,7 +346,31 @@ static __global__ void find_ke_region(
   }
 
   if (tid == 0) {
-    g_ke[bid] = s_ke[0];
+    g_ke[bid * gridDim.x + blockIdx.x] = s_ke[0];
   } // kinetic energy times 2
 }
 
+// Reduce the source/sink block partials before and after thermostatting.
+static __global__ void
+sum_ke_region(const int number_of_blocks, const double* g_partial, double* g_ke)
+{
+  int tid = threadIdx.x;
+  __shared__ double s_ke[512];
+  double ke = 0.0;
+  for (int n = tid; n < number_of_blocks; n += blockDim.x) {
+    ke += g_partial[blockIdx.x * number_of_blocks + n];
+  }
+  s_ke[tid] = ke;
+  __syncthreads();
+
+  for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
+    if (tid < offset) {
+      s_ke[tid] += s_ke[tid + offset];
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    g_ke[blockIdx.x] = s_ke[0];
+  }
+}

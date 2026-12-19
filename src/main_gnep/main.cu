@@ -2,20 +2,25 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+/*----------------------------------------------------------------------------80
+Major contributors:
+  Hongfu Huang: Initial implementation.
+------------------------------------------------------------------------------*/
+
+#include "adam.cuh"
 #include "fitness.cuh"
 #include "parameters.cuh"
-#include "adam.cuh"
 #include "utilities/error.cuh"
 #include "utilities/main_common.cuh"
 #include <stdio.h>
@@ -24,7 +29,7 @@
 
 void print_welcome_information(void);
 
-int main(int argc, char* argv[])
+int main()
 {
   print_welcome_information();
   print_gpu_information();
@@ -35,7 +40,7 @@ int main(int argc, char* argv[])
 
   clock_t time_begin = clock();
   Parameters para;
-  Adam adam(para); 
+  Adam adam(para);
   Fitness fitness(para, &adam);
   clock_t time_finish = clock();
 
@@ -72,7 +77,7 @@ void print_welcome_information(void)
   printf("*                 Welcome to use GNEP                         *\n");
   printf("*      (Gradient-optimized Neuroevolution Potentials)         *\n");
   printf("*             Potential extension for GPUMD                   *\n");
-  printf("*                     version 5.7                             *\n");
+  printf("*                   version 5.9.1                             *\n");
   printf("***************************************************************\n");
   printf("\n");
 }

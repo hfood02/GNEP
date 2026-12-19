@@ -2,27 +2,29 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
 The FIRE (fast inertial relaxation engine) minimizer
 Reference: PhysRevLett 97, 170201 (2006)
            Computational Materials Science 175 (2020) 109584
+
+Major contributors:
+  Shuning Pan: Initial implementation.
 ------------------------------------------------------------------------------*/
 
 #include "minimizer_fire.cuh"
 #include "model/atom.cuh"
 #include "utilities/gpu_macro.cuh"
-#include <cstring>
 
 namespace
 {
@@ -55,13 +57,13 @@ void pairwise_product(GPU_Vector<double>& a, GPU_Vector<double>& b, GPU_Vector<d
 
 __global__ void gpu_sum(const int size, double* a, double* result)
 {
-  int number_of_patches = (size - 1) / 1024 + 1;
+  int number_of_batches = (size - 1) / 1024 + 1;
   int tid = threadIdx.x;
-  int n, patch;
+  int n, batch;
   __shared__ double data[1024];
   data[tid] = 0.0;
-  for (patch = 0; patch < number_of_patches; ++patch) {
-    n = tid + patch * 1024;
+  for (batch = 0; batch < number_of_batches; ++batch) {
+    n = tid + batch * 1024;
     if (n < size)
       data[tid] += a[n];
   }
@@ -76,20 +78,22 @@ __global__ void gpu_sum(const int size, double* a, double* result)
     *result = data[0];
 }
 
-double sum(GPU_Vector<double>& a)
+double sum(GPU_Vector<double>& a, GPU_Vector<double>& result)
 {
   double ret;
-  GPU_Vector<double> result(1);
   gpu_sum<<<1, 1024>>>(a.size(), a.data(), result.data());
   result.copy_to_host(&ret);
   return ret;
 }
 
-double dot(GPU_Vector<double>& a, GPU_Vector<double>& b)
+double dot(
+  GPU_Vector<double>& a,
+  GPU_Vector<double>& b,
+  GPU_Vector<double>& temp,
+  GPU_Vector<double>& result)
 {
-  GPU_Vector<double> temp(a.size());
   pairwise_product(a, b, temp);
-  return sum(temp);
+  return sum(temp, result);
 }
 
 void scalar_multiply(const double& a, GPU_Vector<double>& b, GPU_Vector<double>& c)
@@ -119,12 +123,20 @@ void Minimizer_FIRE::compute(
   GPU_Vector<double> v(size, 0);
   GPU_Vector<double> temp1(size);
   GPU_Vector<double> temp2(size);
+  GPU_Vector<double> dot_result(1);
 
   printf("\nEnergy minimization started.\n");
 
   for (int step = 0; step < number_of_steps_; ++step) {
     force.compute(
-      box, position_per_atom, atom.type, group, atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom);
+      atom.number_of_atoms,
+      box,
+      position_per_atom,
+      atom.type,
+      group,
+      atom.potential_per_atom,
+      atom.force_per_atom,
+      atom.virial_per_atom);
     calculate_force_square_max(atom.force_per_atom);
     const double force_max = sqrt(cpu_force_square_max_[0]);
     calculate_total_potential(atom.potential_per_atom);
@@ -139,40 +151,40 @@ void Minimizer_FIRE::compute(
         break;
     }
 
-    P = dot(v, atom.force_per_atom);
+    P_ = dot(v, atom.force_per_atom, temp1, dot_result);
 
-    if (P > 0) {
-      if (N_neg > N_min) {
-        next_dt = dt * f_inc;
-        if (next_dt < dt_max)
-          dt = next_dt;
-        alpha *= f_alpha;
+    if (P_ > 0) {
+      if (N_neg_ > N_min_) {
+        next_dt = dt_ * f_inc_;
+        if (next_dt < dt_max_)
+          dt_ = next_dt;
+        alpha_ *= f_alpha_;
       }
-      N_neg++;
+      N_neg_++;
     } else {
-      next_dt = dt * f_dec;
-      if (next_dt > dt_min)
-        dt = next_dt;
-      alpha = alpha_start;
+      next_dt = dt_ * f_dec_;
+      if (next_dt > dt_min_)
+        dt_ = next_dt;
+      alpha_ = alpha_start_;
       // move position back
-      scalar_multiply(-0.5 * dt, v, temp1);
+      scalar_multiply(-0.5 * dt_, v, temp1);
       vector_sum(position_per_atom, temp1, position_per_atom);
       v.fill(0);
-      N_neg = 0;
+      N_neg_ = 0;
     }
 
     // md step
     // implicit Euler integration
-    double F_modulus = sqrt(dot(atom.force_per_atom, atom.force_per_atom));
-    double v_modulus = sqrt(dot(v, v));
+    double F_modulus = sqrt(dot(atom.force_per_atom, atom.force_per_atom, temp1, dot_result));
+    double v_modulus = sqrt(dot(v, v, temp1, dot_result));
     // dv = F/m*dt
-    scalar_multiply(dt / m, atom.force_per_atom, temp2);
+    scalar_multiply(dt_ / m_, atom.force_per_atom, temp2);
     vector_sum(v, temp2, v);
-    scalar_multiply(1 - alpha, v, temp1);
-    scalar_multiply(alpha * v_modulus / F_modulus, atom.force_per_atom, temp2);
+    scalar_multiply(1 - alpha_, v, temp1);
+    scalar_multiply(alpha_ * v_modulus / F_modulus, atom.force_per_atom, temp2);
     vector_sum(temp1, temp2, v);
     // dx = v*dt
-    scalar_multiply(dt, v, temp1);
+    scalar_multiply(dt_, v, temp1);
     vector_sum(position_per_atom, temp1, position_per_atom);
   }
 

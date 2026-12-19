@@ -2,21 +2,23 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #pragma once
 #include "action.cuh"
+#include "measure/observer/potential_evaluator.cuh"
 #include "utilities/gpu_vector.cuh"
 #include <memory>
+#include <string>
 #include <vector>
 
 class Atom;
@@ -25,12 +27,23 @@ class Force;
 class Group;
 class Integrate;
 class Ensemble;
+class RunInput;
 class Measure
 {
 public:
+  bool parse_action(
+    const std::vector<std::string>& tokens,
+    Integrate& integrate,
+    std::vector<Group>& group,
+    Atom& atom,
+    Box& box,
+    const std::string& first_potential_filename,
+    const RunInput& run_input);
+
   void pre_run(
     const int number_of_steps,
     const double time_step,
+    const bool adaptive_time_step,
     Integrate& integrate,
     std::vector<Group>& group,
     Atom& atom,
@@ -46,25 +59,17 @@ public:
     Force& force);
 
   void post_run(
-    Atom& atom,
-    Box& box,
-    Integrate& integrate,
-    const int number_of_steps,
-    const double time_step,
-    const double temperature);
+    const int number_of_steps, const double time_step, Integrate& integrate, Atom& atom, Box& box);
 
   void end_of_step(
     const int number_of_steps,
-    int step,
-    const int fixed_group,
-    const int move_group,
+    const int step,
     const double global_time,
-    const double temperature,
     Integrate& integrate,
-    Box& box,
     std::vector<Group>& group,
-    GPU_Vector<double>& thermo,
     Atom& atom,
+    Box& box,
+    GPU_Vector<double>& thermo,
     Force& force);
 
   void post_integrate1(
@@ -77,6 +82,7 @@ public:
     Force& force);
 
   void pre_force(
+    const int number_of_steps,
     const int step,
     const double time_step,
     Integrate& integrate,
@@ -94,6 +100,14 @@ public:
     Box& box,
     Force& force);
 
+private:
+  void check_compatibility(
+    const bool adaptive_time_step,
+    const Integrate& integrate,
+    const std::vector<Group>& group,
+    const Force& force) const;
 
-  std::vector<std::unique_ptr<Action>> actions;
+  Potential_Evaluator& get_potential_evaluator();
+  std::unique_ptr<Potential_Evaluator> potential_evaluator_;
+  std::vector<std::unique_ptr<Action>> actions_;
 };

@@ -2,19 +2,24 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
 Compute block (space) averages of various per-atom quantities.
+
+Major contributors:
+  Zheyong Fan: Initial implementation.
+  Zhixin Liang: Group-resolved momentum.
+  Vivekkumar Panneerselvam: Energy-transfer output for multiple heat reservoirs.
 ------------------------------------------------------------------------------*/
 
 #include "compute.cuh"
@@ -23,61 +28,48 @@ Compute block (space) averages of various per-atom quantities.
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
 #include "utilities/read_file.cuh"
-#include <cstring>
 #include <vector>
 
 #define DIM 3
 
 void Compute::pre_run(
-  const int number_of_steps,
-  const double time_step,
-  Integrate& integrate,
-  std::vector<Group>& group,
-  Atom& atom,
-  Box& box,
-  Force& force)
+  const int, const double, Integrate&, std::vector<Group>& group, Atom& atom, Box&, Force&)
 {
-  number_of_scalars = 0;
+  number_of_scalars_ = 0;
   if (compute_temperature)
-    number_of_scalars += 1;
+    number_of_scalars_ += 1;
   if (compute_potential)
-    number_of_scalars += 1;
+    number_of_scalars_ += 1;
   if (compute_force)
-    number_of_scalars += 3;
+    number_of_scalars_ += 3;
   if (compute_virial)
-    number_of_scalars += 9;
+    number_of_scalars_ += 9;
   if (compute_jp)
-    number_of_scalars += 3;
+    number_of_scalars_ += 3;
   if (compute_jk)
-    number_of_scalars += 3;
+    number_of_scalars_ += 3;
   if (compute_momentum)
-    number_of_scalars += 3;
-  if (number_of_scalars == 0)
+    number_of_scalars_ += 3;
+  if (number_of_scalars_ == 0)
     return;
 
-  int number_of_columns = group[grouping_method].number * number_of_scalars;
-  cpu_group_sum.resize(number_of_columns, 0.0);
-  cpu_group_sum_ave.resize(number_of_columns, 0.0);
+  int number_of_columns = group[grouping_method].number * number_of_scalars_;
+  cpu_group_sum_.resize(number_of_columns, 0.0);
+  cpu_group_sum_ave_.resize(number_of_columns, 0.0);
 
-  gpu_group_sum.resize(number_of_columns);
-  gpu_per_atom_x.resize(atom.number_of_atoms);
-  gpu_per_atom_y.resize(atom.number_of_atoms);
-  gpu_per_atom_z.resize(atom.number_of_atoms);
+  gpu_group_sum_.resize(number_of_columns);
+  gpu_per_atom_x_.resize(atom.number_of_atoms);
+  gpu_per_atom_y_.resize(atom.number_of_atoms);
+  gpu_per_atom_z_.resize(atom.number_of_atoms);
 
-  fid = my_fopen("compute.out", "a");
+  fid_ = my_fopen("compute.out", "a");
 }
 
-void Compute::post_run(
-  Atom& atom,
-  Box& box,
-  Integrate& integrate,
-  const int number_of_steps,
-  const double time_step,
-  const double temperature)
+void Compute::post_run(const int, const double, Integrate&, Atom&, Box&)
 {
-  if (number_of_scalars == 0)
+  if (number_of_scalars_ == 0)
     return;
-  fclose(fid);
+  fclose(fid_);
 
   compute_temperature = 0;
   compute_potential = 0;
@@ -188,12 +180,12 @@ static __global__ void find_group_sum_1(
   int bid = blockIdx.x;
   int group_size = g_group_size[bid];
   int offset = g_group_size_sum[bid];
-  int number_of_patches = (group_size - 1) / 256 + 1;
+  int number_of_batches = (group_size - 1) / 256 + 1;
   __shared__ double s_data[256];
   s_data[tid] = 0.0;
 
-  for (int patch = 0; patch < number_of_patches; patch++) {
-    int k = tid + patch * 256;
+  for (int batch = 0; batch < number_of_batches; batch++) {
+    int k = tid + batch * 256;
     if (k < group_size) {
       int n = g_group_contents[offset + k]; // particle index
       s_data[tid] += g_in[n];
@@ -227,7 +219,7 @@ static __global__ void find_group_sum_3(
   int bid = blockIdx.x;
   int group_size = g_group_size[bid];
   int offset = g_group_size_sum[bid];
-  int number_of_patches = (group_size - 1) / 256 + 1;
+  int number_of_batches = (group_size - 1) / 256 + 1;
   __shared__ double s_fx[256];
   __shared__ double s_fy[256];
   __shared__ double s_fz[256];
@@ -235,8 +227,8 @@ static __global__ void find_group_sum_3(
   s_fy[tid] = 0.0;
   s_fz[tid] = 0.0;
 
-  for (int patch = 0; patch < number_of_patches; patch++) {
-    int k = tid + patch * 256;
+  for (int batch = 0; batch < number_of_batches; batch++) {
+    int k = tid + batch * 256;
     if (k < group_size) {
       int n = g_group_contents[offset + k]; // particle index
       s_fx[tid] += g_fx[n];
@@ -282,7 +274,7 @@ static __global__ void find_group_sum_9(
   int bid = blockIdx.x;
   int group_size = g_group_size[bid];
   int offset = g_group_size_sum[bid];
-  int number_of_patches = (group_size - 1) / 128 + 1;
+  int number_of_batches = (group_size - 1) / 128 + 1;
   __shared__ double s_xx[128];
   __shared__ double s_xy[128];
   __shared__ double s_xz[128];
@@ -302,8 +294,8 @@ static __global__ void find_group_sum_9(
   s_zy[tid] = 0.0;
   s_zz[tid] = 0.0;
 
-  for (int patch = 0; patch < number_of_patches; patch++) {
-    int k = tid + patch * 128;
+  for (int batch = 0; batch < number_of_batches; batch++) {
+    int k = tid + batch * 128;
     if (k < group_size) {
       int n = g_group_contents[offset + k]; // particle index
       s_xx[tid] += g_xx[n];
@@ -348,20 +340,17 @@ static __global__ void find_group_sum_9(
 }
 
 void Compute::end_of_step(
-  const int number_of_steps,
-  int step,
-  const int fixed_group,
-  const int move_group,
-  const double global_time,
-  const double temperature,
+  const int,
+  const int step,
+  const double,
   Integrate& integrate,
-  Box& box,
   std::vector<Group>& group,
-  GPU_Vector<double>& thermo,
   Atom& atom,
-  Force& force)
+  Box&,
+  GPU_Vector<double>&,
+  Force&)
 {
-  if (number_of_scalars == 0)
+  if (number_of_scalars_ == 0)
     return;
   if ((step + 1) % sample_interval != 0)
     return;
@@ -379,14 +368,14 @@ void Compute::end_of_step(
       atom.velocity_per_atom.data(),
       atom.velocity_per_atom.data() + N,
       atom.velocity_per_atom.data() + 2 * N,
-      gpu_per_atom_x.data());
+      gpu_per_atom_x_.data());
     GPU_CHECK_KERNEL
     find_group_sum_1<<<Ng, 256>>>(
       group[grouping_method].size.data(),
       group[grouping_method].size_sum.data(),
       group[grouping_method].contents.data(),
-      gpu_per_atom_x.data(),
-      gpu_group_sum.data() + offset);
+      gpu_per_atom_x_.data(),
+      gpu_group_sum_.data() + offset);
     GPU_CHECK_KERNEL
     offset += Ng;
   }
@@ -396,7 +385,7 @@ void Compute::end_of_step(
       group[grouping_method].size_sum.data(),
       group[grouping_method].contents.data(),
       atom.potential_per_atom.data(),
-      gpu_group_sum.data() + offset);
+      gpu_group_sum_.data() + offset);
     GPU_CHECK_KERNEL
     offset += Ng;
   }
@@ -408,7 +397,7 @@ void Compute::end_of_step(
       atom.force_per_atom.data(),
       atom.force_per_atom.data() + N,
       atom.force_per_atom.data() + 2 * N,
-      gpu_group_sum.data() + offset);
+      gpu_group_sum_.data() + offset);
     GPU_CHECK_KERNEL
     offset += Ng * 3;
   }
@@ -430,7 +419,7 @@ void Compute::end_of_step(
       atom.virial_per_atom.data() + N * 7,
       atom.virial_per_atom.data() + N * 8,
       atom.virial_per_atom.data() + N * 2,
-      gpu_group_sum.data() + offset);
+      gpu_group_sum_.data() + offset);
     GPU_CHECK_KERNEL
     offset += Ng * 9;
   }
@@ -453,19 +442,19 @@ void Compute::end_of_step(
       atom.velocity_per_atom.data(),
       atom.velocity_per_atom.data() + N,
       atom.velocity_per_atom.data() + 2 * N,
-      gpu_per_atom_x.data(),
-      gpu_per_atom_y.data(),
-      gpu_per_atom_z.data());
+      gpu_per_atom_x_.data(),
+      gpu_per_atom_y_.data(),
+      gpu_per_atom_z_.data());
     GPU_CHECK_KERNEL
 
     find_group_sum_3<<<Ng, 256>>>(
       group[grouping_method].size.data(),
       group[grouping_method].size_sum.data(),
       group[grouping_method].contents.data(),
-      gpu_per_atom_x.data(),
-      gpu_per_atom_y.data(),
-      gpu_per_atom_z.data(),
-      gpu_group_sum.data() + offset);
+      gpu_per_atom_x_.data(),
+      gpu_per_atom_y_.data(),
+      gpu_per_atom_z_.data(),
+      gpu_group_sum_.data() + offset);
     GPU_CHECK_KERNEL
     offset += Ng * 3;
   }
@@ -477,19 +466,19 @@ void Compute::end_of_step(
       atom.velocity_per_atom.data(),
       atom.velocity_per_atom.data() + N,
       atom.velocity_per_atom.data() + 2 * N,
-      gpu_per_atom_x.data(),
-      gpu_per_atom_y.data(),
-      gpu_per_atom_z.data());
+      gpu_per_atom_x_.data(),
+      gpu_per_atom_y_.data(),
+      gpu_per_atom_z_.data());
     GPU_CHECK_KERNEL
 
     find_group_sum_3<<<Ng, 256>>>(
       group[grouping_method].size.data(),
       group[grouping_method].size_sum.data(),
       group[grouping_method].contents.data(),
-      gpu_per_atom_x.data(),
-      gpu_per_atom_y.data(),
-      gpu_per_atom_z.data(),
-      gpu_group_sum.data() + offset);
+      gpu_per_atom_x_.data(),
+      gpu_per_atom_y_.data(),
+      gpu_per_atom_z_.data(),
+      gpu_group_sum_.data() + offset);
     GPU_CHECK_KERNEL
     offset += Ng * 3;
   }
@@ -500,118 +489,120 @@ void Compute::end_of_step(
       atom.velocity_per_atom.data(),
       atom.velocity_per_atom.data() + N,
       atom.velocity_per_atom.data() + 2 * N,
-      gpu_per_atom_x.data(),
-      gpu_per_atom_y.data(),
-      gpu_per_atom_z.data());
+      gpu_per_atom_x_.data(),
+      gpu_per_atom_y_.data(),
+      gpu_per_atom_z_.data());
     GPU_CHECK_KERNEL
 
     find_group_sum_3<<<Ng, 256>>>(
       group[grouping_method].size.data(),
       group[grouping_method].size_sum.data(),
       group[grouping_method].contents.data(),
-      gpu_per_atom_x.data(),
-      gpu_per_atom_y.data(),
-      gpu_per_atom_z.data(),
-      gpu_group_sum.data() + offset);
+      gpu_per_atom_x_.data(),
+      gpu_per_atom_y_.data(),
+      gpu_per_atom_z_.data(),
+      gpu_group_sum_.data() + offset);
     GPU_CHECK_KERNEL
     offset += Ng * 3;
   }
 
-  gpu_group_sum.copy_to_host(cpu_group_sum.data());
+  gpu_group_sum_.copy_to_host(cpu_group_sum_.data());
 
-  for (int n = 0; n < Ng * number_of_scalars; ++n)
-    cpu_group_sum_ave[n] += cpu_group_sum[n];
+  for (int n = 0; n < Ng * number_of_scalars_; ++n)
+    cpu_group_sum_ave_[n] += cpu_group_sum_[n];
 
   if (output_flag) {
-    if (integrate.type == 26) {
+    if (integrate.get_type() == EnsembleType::HEAT_HYBRID) {
       //  Extract energy from multiple thermal reservoirs
-      int num_thermostats = integrate.ensemble->energy_transferred_n.size();
-      output_results_n(integrate.ensemble->energy_transferred_n.data(), group, num_thermostats);
+      const std::vector<double>& energy_transferred = integrate.get_energy_transferred_n();
+      int num_thermostats = energy_transferred.size();
+      output_results_n(energy_transferred.data(), group, num_thermostats);
     } else {
       // Use legacy version for other ensemble types
-      output_results(integrate.ensemble->energy_transferred, group);
+      output_results(integrate.get_energy_transferred(), group);
     }
 
-    for (int n = 0; n < Ng * number_of_scalars; ++n)
-      cpu_group_sum_ave[n] = 0.0;
+    for (int n = 0; n < Ng * number_of_scalars_; ++n)
+      cpu_group_sum_ave_[n] = 0.0;
   }
 }
 
 void Compute::output_results(const double energy_transferred[], const std::vector<Group>& group)
 {
   int Ng = group[grouping_method].number;
-  for (int n = 0; n < number_of_scalars; ++n) {
+  for (int n = 0; n < number_of_scalars_; ++n) {
     int offset = n * Ng;
     for (int k = 0; k < Ng; k++) {
-      double tmp = cpu_group_sum_ave[k + offset] / output_interval;
+      double tmp = cpu_group_sum_ave_[k + offset] / output_interval;
       if (compute_temperature && n == 0) {
         tmp /= group[grouping_method].cpu_size[k];
       }
-      fprintf(fid, "%15.6e", tmp);
+      fprintf(fid_, "%15.6e", tmp);
     }
   }
 
   if (compute_temperature) {
-    fprintf(fid, "%15.6e", energy_transferred[0]);
-    fprintf(fid, "%15.6e", energy_transferred[1]);
+    fprintf(fid_, "%15.6e", energy_transferred[0]);
+    fprintf(fid_, "%15.6e", energy_transferred[1]);
   }
 
-  fprintf(fid, "\n");
-  fflush(fid);
+  fprintf(fid_, "\n");
+  fflush(fid_);
 }
 
 void Compute::output_results_n(
   const double energy_transferred_n[], const std::vector<Group>& group, int num_thermostats)
 {
   int Ng = group[grouping_method].number;
-  for (int n = 0; n < number_of_scalars; ++n) {
+  for (int n = 0; n < number_of_scalars_; ++n) {
     int offset = n * Ng;
     for (int k = 0; k < Ng; k++) {
-      double tmp = cpu_group_sum_ave[k + offset] / output_interval;
+      double tmp = cpu_group_sum_ave_[k + offset] / output_interval;
       if (compute_temperature && n == 0) {
         tmp /= group[grouping_method].cpu_size[k];
       }
-      fprintf(fid, "%15.6e", tmp);
+      fprintf(fid_, "%15.6e", tmp);
     }
   }
 
   // Output energy transferred for ALL thermostats (dynamic number)
   if (compute_temperature) {
     for (int i = 0; i < num_thermostats; i++) {
-      fprintf(fid, "%15.6e", energy_transferred_n[i]);
+      fprintf(fid_, "%15.6e", energy_transferred_n[i]);
     }
   }
 
-  fprintf(fid, "\n");
-  fflush(fid);
+  fprintf(fid_, "\n");
+  fflush(fid_);
 }
 
-Compute::Compute(const char** param, int num_param, const std::vector<Group>& group)
+Compute::Compute(const std::vector<std::string>& tokens, const std::vector<Group>& group)
 {
-  parse(param, num_param, group);
+  parse(tokens, group);
   action_name = "compute";
 }
 
-void Compute::parse(const char** param, int num_param, const std::vector<Group>& group)
+void Compute::parse(const std::vector<std::string>& tokens, const std::vector<Group>& group)
 {
   printf("Compute space and/or time average of:\n");
+  const int num_param = tokens.size();
   if (num_param < 5) {
     PRINT_INPUT_ERROR("compute should have at least 4 parameters.");
   }
 
   // grouping_method
-  if (!is_valid_int(param[1], &grouping_method)) {
+  if (!is_valid_int(tokens[1], &grouping_method)) {
     PRINT_INPUT_ERROR("grouping method of compute should be integer.");
   }
   if (grouping_method < 0) {
     PRINT_INPUT_ERROR("grouping method should >= 0.");
   }
-  if (grouping_method >= group.size()) {
+  if (static_cast<size_t>(grouping_method) >= group.size()) {
     PRINT_INPUT_ERROR("grouping method exceeds the bound.");
   }
 
   // sample_interval
-  if (!is_valid_int(param[2], &sample_interval)) {
+  if (!is_valid_int(tokens[2], &sample_interval)) {
     PRINT_INPUT_ERROR("sampling interval of compute should be integer.");
   }
   if (sample_interval <= 0) {
@@ -619,7 +610,7 @@ void Compute::parse(const char** param, int num_param, const std::vector<Group>&
   }
 
   // output_interval
-  if (!is_valid_int(param[3], &output_interval)) {
+  if (!is_valid_int(tokens[3], &output_interval)) {
     PRINT_INPUT_ERROR("output interval of compute should be integer.");
   }
   if (output_interval <= 0) {
@@ -628,25 +619,25 @@ void Compute::parse(const char** param, int num_param, const std::vector<Group>&
 
   // temperature potential force virial jp jk (order is not important)
   for (int k = 0; k < num_param - 4; ++k) {
-    if (strcmp(param[k + 4], "temperature") == 0) {
+    if (tokens[k + 4] == "temperature") {
       compute_temperature = 1;
       printf("    temperature\n");
-    } else if (strcmp(param[k + 4], "potential") == 0) {
+    } else if (tokens[k + 4] == "potential") {
       compute_potential = 1;
       printf("    potential energy\n");
-    } else if (strcmp(param[k + 4], "force") == 0) {
+    } else if (tokens[k + 4] == "force") {
       compute_force = 1;
       printf("    force\n");
-    } else if (strcmp(param[k + 4], "virial") == 0) {
+    } else if (tokens[k + 4] == "virial") {
       compute_virial = 1;
       printf("    virial\n");
-    } else if (strcmp(param[k + 4], "jp") == 0) {
+    } else if (tokens[k + 4] == "jp") {
       compute_jp = 1;
       printf("    potential part of heat current\n");
-    } else if (strcmp(param[k + 4], "jk") == 0) {
+    } else if (tokens[k + 4] == "jk") {
       compute_jk = 1;
       printf("    kinetic part of heat current\n");
-    } else if (strcmp(param[k + 4], "momentum") == 0) {
+    } else if (tokens[k + 4] == "momentum") {
       compute_momentum = 1;
       printf("    momentum\n");
     } else {

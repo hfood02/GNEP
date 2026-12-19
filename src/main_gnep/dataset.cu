@@ -2,24 +2,31 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
+
+/*----------------------------------------------------------------------------80
+Major contributors:
+  Hongfu Huang: Initial implementation.
+------------------------------------------------------------------------------*/
 
 #include "dataset.cuh"
 #include "mic.cuh"
 #include "parameters.cuh"
 #include "utilities/common.cuh"
 #include "utilities/error.cuh"
-#include "utilities/gnep_utilities.cuh"
-#include <algorithm> 
+
+#include "gnep_utilities.cuh"
+
+#include <algorithm>
 
 Dataset::~Dataset()
 {
@@ -93,7 +100,7 @@ void Dataset::find_has_type(Parameters& para)
   has_virial_gpu.copy_from_host(has_virial.data());
 }
 
-void Dataset::find_Na(Parameters& para)
+void Dataset::find_Na()
 {
   Na_cpu.resize(Nc);
   Na_sum_cpu.resize(Nc);
@@ -128,7 +135,12 @@ void Dataset::find_Na(Parameters& para)
   Na_sum.copy_from_host(Na_sum_cpu.data());
 }
 
-static __global__ void gpu_find_batch_idx(const int N, const int Nc, const int* __restrict__ g_Na, const int* __restrict__ g_Na_sum, int* g_batch_index)
+static __global__ void gpu_find_batch_idx(
+  const int N,
+  const int Nc,
+  const int* __restrict__ g_Na,
+  const int* __restrict__ g_Na_sum,
+  int* g_batch_index)
 {
   int n1 = threadIdx.x + blockIdx.x * blockDim.x;
   if (n1 < N) {
@@ -165,7 +177,7 @@ void Dataset::initialize_gpu_data(Parameters& para)
   for (int n = 0; n < Nc; ++n) {
     weight_cpu[n] = structures[n].weight;
     energy_ref_cpu[n] = structures[n].energy / structures[n].num_atom;
-    sum_energy_ref += structures[n].energy; 
+    sum_energy_ref += structures[n].energy;
     for (int k = 0; k < 6; ++k) {
       virial_ref_cpu[k * Nc + n] = structures[n].virial[k] / structures[n].num_atom;
     }
@@ -204,7 +216,6 @@ void Dataset::initialize_gpu_data(Parameters& para)
   virial_ref_gpu.copy_from_host(virial_ref_cpu.data());
   force_ref_gpu.copy_from_host(force_ref_cpu.data());
   temperature_ref_gpu.copy_from_host(temperature_ref_cpu.data());
-
 
   box.resize(Nc * 18);
   box_original.resize(Nc * 9);
@@ -291,7 +302,7 @@ void Dataset::find_neighbor(Parameters& para)
   std::vector<int> NN_angular_cpu(N);
 
   std::vector<int> atomic_numbers_from_zero(para.atomic_numbers.size());
-  for (int n = 0; n < para.atomic_numbers.size(); ++n) {
+  for (size_t n = 0; n < para.atomic_numbers.size(); ++n) {
     atomic_numbers_from_zero[n] = para.atomic_numbers[n] - 1;
   }
   GPU_Vector<int> atomic_numbers(para.atomic_numbers.size());
@@ -353,7 +364,12 @@ void Dataset::find_neighbor(Parameters& para)
 }
 
 void Dataset::construct(
-  Parameters& para, std::vector<Structure>& structures_input, bool require_grad, int n1, int n2, int device_id)
+  Parameters& para,
+  std::vector<Structure>& structures_input,
+  bool require_grad,
+  int n1,
+  int n2,
+  int device_id)
 {
   this->device_id = device_id;
   CHECK(cudaSetDevice(device_id));
@@ -366,7 +382,7 @@ void Dataset::construct(
   error_gpu.resize(Nc);
   diff_gpu_v.resize(Nc * 6);
   diff_gpu_e.resize(Nc);
-  find_Na(para);
+  find_Na();
   initialize_gpu_data(para);
   find_neighbor(para);
   if (require_grad) {
@@ -374,11 +390,7 @@ void Dataset::construct(
     const int block_size = 32;
     const int grid_size = (N - 1) / block_size + 1;
     gpu_find_batch_idx<<<grid_size, block_size>>>(
-      N,
-      Nc,
-      Na.data(),
-      Na_sum.data(),
-      batch_idx.data());
+      N, Nc, Na.data(), Na_sum.data(), batch_idx.data());
     GPU_CHECK_KERNEL
   }
 }
@@ -485,10 +497,7 @@ std::vector<float> Dataset::get_mse_force(Parameters& para, const bool use_weigh
   return mse_array;
 }
 
-std::vector<float> Dataset::get_mse_energy(
-  Parameters& para,
-  const bool use_weight,
-  int device_id)
+std::vector<float> Dataset::get_mse_energy(Parameters& para, const bool use_weight, int device_id)
 {
   CHECK(cudaSetDevice(device_id));
 

@@ -2,29 +2,33 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
 Apply electron stopping.
+
+Major contributors:
+  Zheyong Fan: Initial implementation.
+  Jiahui Liu: Cumulative energy loss from electronic stopping.
+  Yixin Deng: Corrected energy-loss accumulation outside the stopping range.
 ------------------------------------------------------------------------------*/
 
 #include "electron_stop.cuh"
 #include "model/atom.cuh"
 #include "utilities/common.cuh"
-#include "utilities/gpu_vector.cuh"
 #include "utilities/gpu_macro.cuh"
-#include <iostream>
+#include "utilities/gpu_vector.cuh"
+#include <fstream>
 #include <vector>
-#include <cstring>
 
 static void __global__ find_stopping_force(
   const int num_atoms,
@@ -158,147 +162,129 @@ void Electron_Stop::apply_stopping_force(const double time_step, Atom& atom)
 {
   find_stopping_force<<<(atom.number_of_atoms - 1) / 64 + 1, 64>>>(
     atom.number_of_atoms,
-    num_points,
+    num_points_,
     time_step,
-    energy_min,
-    energy_max,
-    1.0 / energy_interval,
-    stopping_power_gpu.data(),
+    energy_min_,
+    energy_max_,
+    1.0 / energy_interval_,
+    stopping_power_gpu_.data(),
     atom.type.data(),
     atom.mass.data(),
     atom.velocity_per_atom.data(),
-    stopping_force.data(),
-    stopping_loss.data());
+    stopping_force_.data(),
+    stopping_loss_.data());
 
   GPU_CHECK_KERNEL
 
-  find_force_average<<<3, 1024>>>(atom.number_of_atoms, stopping_force.data());
+  find_force_average<<<3, 1024>>>(atom.number_of_atoms, stopping_force_.data());
   GPU_CHECK_KERNEL
 
   apply_electron_stopping<<<(atom.number_of_atoms - 1) / 64 + 1, 64>>>(
-    atom.number_of_atoms, stopping_force.data(), atom.force_per_atom.data());
+    atom.number_of_atoms, stopping_force_.data(), atom.force_per_atom.data());
   GPU_CHECK_KERNEL
 }
 
 void Electron_Stop::accumulate_stopping_loss(Atom& atom)
 {
-  find_power_loss<<<1, 1024>>>(atom.number_of_atoms, stopping_loss.data());
+  find_power_loss<<<1, 1024>>>(atom.number_of_atoms, stopping_loss_.data());
   GPU_CHECK_KERNEL
 
   double power_loss_host;
   CHECK(gpuMemcpyFromSymbol(
     &power_loss_host, device_power_loss, sizeof(double), 0, gpuMemcpyDeviceToHost));
-  stopping_power_loss += power_loss_host;
+  stopping_power_loss_ += power_loss_host;
 }
 
 void Electron_Stop::setup_force(
-  const double time_step,
-  Integrate& integrate,
-  std::vector<Group>& group,
-  Atom& atom,
-  Box& box,
-  Force& force)
+  const double time_step, Integrate&, std::vector<Group>&, Atom& atom, Box&, Force&)
 {
   apply_stopping_force(time_step, atom);
 }
 
 void Electron_Stop::post_force(
-  const int step,
-  const double time_step,
-  Integrate& integrate,
-  std::vector<Group>& group,
-  Atom& atom,
-  Box& box,
-  Force& force)
+  const int, const double time_step, Integrate&, std::vector<Group>&, Atom& atom, Box&, Force&)
 {
   apply_stopping_force(time_step, atom);
 }
 
 void Electron_Stop::end_of_step(
   const int,
-  int,
   const int,
-  const int,
-  const double,
   const double,
   Integrate&,
-  Box&,
   std::vector<Group>&,
-  GPU_Vector<double>&,
   Atom& atom,
+  Box&,
+  GPU_Vector<double>&,
   Force&)
 {
   accumulate_stopping_loss(atom);
 }
 
 Electron_Stop::Electron_Stop(
-  const char** param, int num_param, const int num_atoms, const int num_types)
+  const std::vector<std::string>& tokens, const int num_atoms, const int num_types)
 {
+  const int num_param = tokens.size();
   action_name = "electron_stop";
   printf("Apply electron stopping.\n");
   if (num_param != 2) {
     PRINT_INPUT_ERROR("electron_stop should have 1 parameter.\n");
   }
-  printf("    using the stopping power data in %s.\n", param[1]);
+  printf("    using the stopping power data in %s.\n", tokens[1].c_str());
 
-  std::ifstream input(param[1]);
+  std::ifstream input(tokens[1]);
   if (!input.is_open()) {
-    printf("Failed to open %s.\n", param[1]);
+    printf("Failed to open %s.\n", tokens[1].c_str());
     exit(1);
   }
 
-  std::vector<std::string> tokens = get_tokens(input);
-  if (tokens.size() != 3) {
+  std::vector<std::string> header_tokens = get_tokens(input);
+  if (header_tokens.size() != 3) {
     PRINT_INPUT_ERROR("The first line of the stopping power file should have 3 values.");
   }
-  num_points = get_int_from_token(tokens[0], __FILE__, __LINE__);
-  if (num_points < 2) {
+  num_points_ = get_int_from_token(header_tokens[0], __FILE__, __LINE__);
+  if (num_points_ < 2) {
     PRINT_INPUT_ERROR("Number of energy values should >= 2.\n");
   } else {
-    printf("    number of energy values = %d.\n", num_points);
+    printf("    number of energy values = %d.\n", num_points_);
   }
 
-  energy_min = get_double_from_token(tokens[1], __FILE__, __LINE__);
-  if (energy_min <= 0) {
+  energy_min_ = get_double_from_token(header_tokens[1], __FILE__, __LINE__);
+  if (energy_min_ <= 0) {
     PRINT_INPUT_ERROR("energy_min should > 0.\n");
   } else {
-    printf("    energy_min = %g eV.\n", energy_min);
+    printf("    energy_min = %g eV.\n", energy_min_);
   }
 
-  energy_max = get_double_from_token(tokens[2], __FILE__, __LINE__);
-  if (energy_max <= energy_min) {
+  energy_max_ = get_double_from_token(header_tokens[2], __FILE__, __LINE__);
+  if (energy_max_ <= energy_min_) {
     PRINT_INPUT_ERROR("energy_max should > energy_min.\n");
   } else {
-    printf("    energy_max = %g eV.\n", energy_max);
+    printf("    energy_max = %g eV.\n", energy_max_);
   }
 
-  energy_interval = (energy_max - energy_min) / (num_points - 1);
-  printf("    energy interval = %g eV.\n", energy_interval);
+  energy_interval_ = (energy_max_ - energy_min_) / (num_points_ - 1);
+  printf("    energy interval = %g eV.\n", energy_interval_);
 
-  stopping_power_cpu.resize(num_points * num_types);
-  for (int n = 0; n < num_points; ++n) {
-    std::vector<std::string> tokens = get_tokens(input);
-    if (tokens.size() != num_types) {
+  stopping_power_cpu_.resize(num_points_ * num_types);
+  for (int n = 0; n < num_points_; ++n) {
+    std::vector<std::string> line_tokens = get_tokens(input);
+    if (line_tokens.size() != static_cast<size_t>(num_types)) {
       PRINT_INPUT_ERROR("Number of values does not match with the number of elements.");
     }
     for (int t = 0; t < num_types; ++t) {
-      stopping_power_cpu[t * num_points + n] = get_double_from_token(tokens[t], __FILE__, __LINE__);
+      stopping_power_cpu_[t * num_points_ + n] =
+        get_double_from_token(line_tokens[t], __FILE__, __LINE__);
     }
   }
 
-  stopping_power_gpu.resize(num_points * num_types);
-  stopping_power_gpu.copy_from_host(stopping_power_cpu.data());
-  stopping_force.resize(num_atoms * 3);
-  stopping_loss.resize(num_atoms);
+  stopping_power_gpu_.resize(num_points_ * num_types);
+  stopping_power_gpu_.copy_from_host(stopping_power_cpu_.data());
+  stopping_force_.resize(num_atoms * 3);
+  stopping_loss_.resize(num_atoms);
 }
 
-void Electron_Stop::post_run(
-  Atom& atom,
-  Box& box,
-  Integrate& integrate,
-  const int number_of_steps,
-  const double time_step,
-  const double temperature)
+void Electron_Stop::post_run(const int, const double, Integrate&, Atom&, Box&)
 {
-  printf("Total electron stopping power loss = %g eV.\n", stopping_power_loss);
+  printf("Total electron stopping power loss = %g eV.\n", stopping_power_loss_);
 }

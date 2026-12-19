@@ -2,19 +2,22 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
 Add random forces with zero mean and specified variance.
+
+Major contributors:
+  Zheyong Fan: Initial implementation.
 ------------------------------------------------------------------------------*/
 
 #include "add_random_force.cuh"
@@ -22,9 +25,7 @@ Add random forces with zero mean and specified variance.
 #include "utilities/gpu_macro.cuh"
 #include "utilities/read_file.cuh"
 #include <cstdlib>
-#include <iostream>
 #include <vector>
-#include <cstring>
 
 static __global__ void initialize_curand_states(gpurandState* state, int N, int seed)
 {
@@ -60,28 +61,28 @@ static __global__ void gpu_sum_force(int N, double* g_fx, double* g_fy, double* 
   //<<<3, 1024>>>
   int tid = threadIdx.x;
   int bid = blockIdx.x;
-  int number_of_patches = (N - 1) / 1024 + 1;
+  int number_of_batches = (N - 1) / 1024 + 1;
   __shared__ double s_f[1024];
   double f = 0.0;
 
   switch (bid) {
     case 0:
-      for (int patch = 0; patch < number_of_patches; ++patch) {
-        int n = tid + patch * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           f += g_fx[n];
       }
       break;
     case 1:
-      for (int patch = 0; patch < number_of_patches; ++patch) {
-        int n = tid + patch * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           f += g_fy[n];
       }
       break;
     case 2:
-      for (int patch = 0; patch < number_of_patches; ++patch) {
-        int n = tid + patch * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           f += g_fz[n];
       }
@@ -89,7 +90,6 @@ static __global__ void gpu_sum_force(int N, double* g_fx, double* g_fy, double* 
   }
   s_f[tid] = f;
   __syncthreads();
-
 
   for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
     if (tid < offset) {
@@ -143,30 +143,20 @@ void Add_Random_Force::apply_random_force(Atom& atom)
 }
 
 void Add_Random_Force::setup_force(
-  const double time_step,
-  Integrate& integrate,
-  std::vector<Group>& group,
-  Atom& atom,
-  Box& box,
-  Force& force)
+  const double, Integrate&, std::vector<Group>&, Atom& atom, Box&, Force&)
 {
   apply_random_force(atom);
 }
 
 void Add_Random_Force::post_force(
-  const int step,
-  const double time_step,
-  Integrate& integrate,
-  std::vector<Group>& group,
-  Atom& atom,
-  Box& box,
-  Force& force)
+  const int, const double, Integrate&, std::vector<Group>&, Atom& atom, Box&, Force&)
 {
   apply_random_force(atom);
 }
 
-Add_Random_Force::Add_Random_Force(const char** param, int num_param, int number_of_atoms)
+Add_Random_Force::Add_Random_Force(const std::vector<std::string>& tokens, int number_of_atoms)
 {
+  const int num_param = tokens.size();
   action_name = "add_random_force";
   printf("Add force.\n");
 
@@ -176,7 +166,7 @@ Add_Random_Force::Add_Random_Force(const char** param, int num_param, int number
   }
 
   // parse force variance
-  if (!is_valid_real(param[1], &force_variance_)) {
+  if (!is_valid_real(tokens[1], &force_variance_)) {
     PRINT_INPUT_ERROR("force variance should be a number.\n");
   }
   if (force_variance_ < 0) {

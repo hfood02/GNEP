@@ -2,21 +2,24 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
 The FIRE (fast inertial relaxation engine) minimizer
 Reference: PhysRevLett 97, 170201 (2006)
            Computational Materials Science 175 (2020) 109584
+
+Major contributors:
+  Yongchao Wu: Initial implementation.
 ------------------------------------------------------------------------------*/
 
 #include "minimizer_fire_box_change.cuh"
@@ -24,7 +27,6 @@ Reference: PhysRevLett 97, 170201 (2006)
 #include "utilities/gpu_macro.cuh"
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace
 {
@@ -77,70 +79,70 @@ static __global__ void gpu_sum_virial(
 {
   int tid = threadIdx.x;
   int bid = blockIdx.x;
-  int number_of_patches = (N - 1) / 1024 + 1;
+  int number_of_batches = (N - 1) / 1024 + 1;
   __shared__ double s_s[1024];
   double s = 0.0;
 
   switch (bid) {
     case 0:
-      for (int p = 0; p < number_of_patches; ++p) {
-        int n = tid + p * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           s += g_sxx[n];
       }
       break;
     case 1:
-      for (int p = 0; p < number_of_patches; ++p) {
-        int n = tid + p * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           s += g_sxy[n];
       }
       break;
     case 2:
-      for (int p = 0; p < number_of_patches; ++p) {
-        int n = tid + p * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           s += g_sxz[n];
       }
       break;
     case 3:
-      for (int p = 0; p < number_of_patches; ++p) {
-        int n = tid + p * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           s += g_syx[n];
       }
       break;
     case 4:
-      for (int p = 0; p < number_of_patches; ++p) {
-        int n = tid + p * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           s += g_syy[n];
       }
       break;
     case 5:
-      for (int p = 0; p < number_of_patches; ++p) {
-        int n = tid + p * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           s += g_syz[n];
       }
       break;
     case 6:
-      for (int p = 0; p < number_of_patches; ++p) {
-        int n = tid + p * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           s += g_szx[n];
       }
       break;
     case 7:
-      for (int p = 0; p < number_of_patches; ++p) {
-        int n = tid + p * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           s += g_szy[n];
       }
       break;
     case 8:
-      for (int p = 0; p < number_of_patches; ++p) {
-        int n = tid + p * 1024;
+      for (int batch = 0; batch < number_of_batches; ++batch) {
+        int n = tid + batch * 1024;
         if (n < N)
           s += g_szz[n];
       }
@@ -187,13 +189,13 @@ void pairwise_product(GPU_Vector<double>& a, GPU_Vector<double>& b, GPU_Vector<d
 
 __global__ void gpu_sum(const int size, double* a, double* result)
 {
-  int number_of_patches = (size - 1) / 1024 + 1;
+  int number_of_batches = (size - 1) / 1024 + 1;
   int tid = threadIdx.x;
-  int n, patch;
+  int n, batch;
   __shared__ double data[1024];
   data[tid] = 0.0;
-  for (patch = 0; patch < number_of_patches; ++patch) {
-    n = tid + patch * 1024;
+  for (batch = 0; batch < number_of_batches; ++batch) {
+    n = tid + batch * 1024;
     if (n < size)
       data[tid] += a[n];
   }
@@ -207,20 +209,22 @@ __global__ void gpu_sum(const int size, double* a, double* result)
     *result = data[0];
 }
 
-double sum(GPU_Vector<double>& a)
+double sum(GPU_Vector<double>& a, GPU_Vector<double>& result)
 {
   double ret;
-  GPU_Vector<double> result(1);
   gpu_sum<<<1, 1024>>>(a.size(), a.data(), result.data());
   result.copy_to_host(&ret);
   return ret;
 }
 
-double dot(GPU_Vector<double>& a, GPU_Vector<double>& b)
+double dot(
+  GPU_Vector<double>& a,
+  GPU_Vector<double>& b,
+  GPU_Vector<double>& temp,
+  GPU_Vector<double>& result)
 {
-  GPU_Vector<double> temp(a.size());
   pairwise_product(a, b, temp);
-  return sum(temp);
+  return sum(temp, result);
 }
 
 void scalar_multiply(const double& a, GPU_Vector<double>& b, GPU_Vector<double>& c)
@@ -252,6 +256,8 @@ void Minimizer_FIRE_Box_Change::compute(
   GPU_Vector<double> temp2(size + 9);
   GPU_Vector<double> force_temp(size + 9, 0.0);
   GPU_Vector<double> virialtot(9);
+  GPU_Vector<double> dot_result(1);
+  GPU_Vector<double> strain_increment(9);
 
   double L_scale = std::cbrt(box.get_volume());
   const double stress_tolerance_GPa = 1e-4;
@@ -261,7 +267,14 @@ void Minimizer_FIRE_Box_Change::compute(
   for (int step = 0; step < number_of_steps_; ++step) {
 
     force.compute(
-      box, position_per_atom, atom.type, group, atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom);
+      atom.number_of_atoms,
+      box,
+      position_per_atom,
+      atom.type,
+      group,
+      atom.potential_per_atom,
+      atom.force_per_atom,
+      atom.virial_per_atom);
 
     gpu_sum_virial<<<9, 1024>>>(
       number_of_atoms_,
@@ -290,7 +303,7 @@ void Minimizer_FIRE_Box_Change::compute(
 
     double pressure = (stress_GPa[0] + stress_GPa[4] + stress_GPa[8]) / 3.0;
 
-    if (hydrostatic_strain == 1) {
+    if (hydrostatic_strain_ == 1) {
       max_stress_component = std::abs(pressure);
       double trace_virial = virial_cpu[0] + virial_cpu[4] + virial_cpu[8];
       for (int i = 0; i < 9; i++)
@@ -309,7 +322,10 @@ void Minimizer_FIRE_Box_Change::compute(
     }
 
     gpuMemcpy(
-      force_temp.data(), atom.force_per_atom.data(), size * sizeof(double), gpuMemcpyDeviceToDevice);
+      force_temp.data(),
+      atom.force_per_atom.data(),
+      size * sizeof(double),
+      gpuMemcpyDeviceToDevice);
     gpuMemcpy(force_temp.data() + size, virial_cpu, 9 * sizeof(double), gpuMemcpyHostToDevice);
 
     calculate_force_square_max(atom.force_per_atom);
@@ -337,38 +353,38 @@ void Minimizer_FIRE_Box_Change::compute(
       }
     }
 
-    P = dot(v, force_temp);
+    P_ = dot(v, force_temp, temp1, dot_result);
 
-    if (P > 0) {
-      if (N_pos > N_min) {
-        next_dt = dt * f_inc;
-        if (next_dt > dt_max)
-          next_dt = dt_max;
-        dt = next_dt;
-        alpha *= f_alpha;
+    if (P_ > 0) {
+      if (N_pos_ > N_min_) {
+        next_dt = dt_ * f_inc_;
+        if (next_dt > dt_max_)
+          next_dt = dt_max_;
+        dt_ = next_dt;
+        alpha_ *= f_alpha_;
       }
-      N_pos++;
+      N_pos_++;
     } else {
-      next_dt = dt * f_dec;
-      if (next_dt < dt_min)
-        next_dt = dt_min;
-      dt = next_dt;
-      alpha = alpha_start;
+      next_dt = dt_ * f_dec_;
+      if (next_dt < dt_min_)
+        next_dt = dt_min_;
+      dt_ = next_dt;
+      alpha_ = alpha_start_;
       v.fill(0);
-      N_pos = 0;
+      N_pos_ = 0;
     }
 
     // MD Step - Implicit Euler Integration for Generalized Vector
-    double F_modulus = sqrt(dot(force_temp, force_temp));
-    double v_modulus = sqrt(dot(v, v));
+    double F_modulus = sqrt(dot(force_temp, force_temp, temp1, dot_result));
+    double v_modulus = sqrt(dot(v, v, temp1, dot_result));
 
     // dv = F/m*dt
-    scalar_multiply(dt / m, force_temp, temp2);
+    scalar_multiply(dt_ / m_, force_temp, temp2);
     vector_sum(v, temp2, v);
-    scalar_multiply(1 - alpha, v, temp1);
+    scalar_multiply(1 - alpha_, v, temp1);
 
     if (F_modulus > 1e-12) {
-      scalar_multiply(alpha * v_modulus / F_modulus, force_temp, temp2);
+      scalar_multiply(alpha_ * v_modulus / F_modulus, force_temp, temp2);
     } else {
       temp2.fill(0.0);
     }
@@ -380,7 +396,7 @@ void Minimizer_FIRE_Box_Change::compute(
     // dEps = v_box * dt / L_scale
     double dEps[9];
     for (int i = 0; i < 9; i++)
-      dEps[i] = v_box_cpu[i] * dt / L_scale;
+      dEps[i] = v_box_cpu[i] * dt_ / L_scale;
 
     // 1. H_new = H + dEps * H
     double dH[9];
@@ -390,16 +406,12 @@ void Minimizer_FIRE_Box_Change::compute(
     box.get_inverse();
 
     // 2. dr = v*dt + dEps*r
-    double* d_dEps;
-    gpuMalloc(&d_dEps, 9 * sizeof(double));
-    gpuMemcpy(d_dEps, dEps, 9 * sizeof(double), gpuMemcpyHostToDevice);
+    strain_increment.copy_from_host(dEps);
 
     int threadsPerBlock = 128;
     int blocksPerGrid = (number_of_atoms_ - 1) / threadsPerBlock + 1;
     update_pos_with_strain_kernel<<<blocksPerGrid, threadsPerBlock>>>(
-      number_of_atoms_, position_per_atom.data(), v.data(), d_dEps, dt);
-
-    gpuFree(d_dEps);
+      number_of_atoms_, position_per_atom.data(), v.data(), strain_increment.data(), dt_);
   }
 
   printf("Energy minimization finished.\n\n");

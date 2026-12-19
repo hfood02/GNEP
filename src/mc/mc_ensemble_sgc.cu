@@ -2,15 +2,15 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
@@ -24,142 +24,40 @@ precipitation in alloys, Phys. Rev. B 85, 184203 (2012).
 [2] B. Sadigh and P. Erhart
 Calculations of excess free energies of precipitates via direct thermodynamic
 integration across phase boundaries, Phys. Rev. B 86, 134204 (2012).
+
+Major contributors:
+  Zheyong Fan: Initial implementation.
+  dingxu2016: Corrected the composition bias in VCSGC acceptance probabilities.
 ------------------------------------------------------------------------------*/
 
 #include "mc_ensemble_sgc.cuh"
+#include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
-#include <map>
-#include <cstring>
-
-const std::map<std::string, double> MASS_TABLE{
-  {"H", 1.0080000000},
-  {"He", 4.0026020000},
-  {"Li", 6.9400000000},
-  {"Be", 9.0121831000},
-  {"B", 10.8100000000},
-  {"C", 12.0110000000},
-  {"N", 14.0070000000},
-  {"O", 15.9990000000},
-  {"F", 18.9984031630},
-  {"Ne", 20.1797000000},
-  {"Na", 22.9897692800},
-  {"Mg", 24.3050000000},
-  {"Al", 26.9815385000},
-  {"Si", 28.0850000000},
-  {"P", 30.9737619980},
-  {"S", 32.0600000000},
-  {"Cl", 35.4500000000},
-  {"Ar", 39.9480000000},
-  {"K", 39.0983000000},
-  {"Ca", 40.0780000000},
-  {"Sc", 44.9559080000},
-  {"Ti", 47.8670000000},
-  {"V", 50.9415000000},
-  {"Cr", 51.9961000000},
-  {"Mn", 54.9380440000},
-  {"Fe", 55.8450000000},
-  {"Co", 58.9331940000},
-  {"Ni", 58.6934000000},
-  {"Cu", 63.5460000000},
-  {"Zn", 65.3800000000},
-  {"Ga", 69.7230000000},
-  {"Ge", 72.6300000000},
-  {"As", 74.9215950000},
-  {"Se", 78.9710000000},
-  {"Br", 79.9040000000},
-  {"Kr", 83.7980000000},
-  {"Rb", 85.4678000000},
-  {"Sr", 87.6200000000},
-  {"Y", 88.9058400000},
-  {"Zr", 91.2240000000},
-  {"Nb", 92.9063700000},
-  {"Mo", 95.9500000000},
-  {"Tc", 98},
-  {"Ru", 101.0700000000},
-  {"Rh", 102.9055000000},
-  {"Pd", 106.4200000000},
-  {"Ag", 107.8682000000},
-  {"Cd", 112.4140000000},
-  {"In", 114.8180000000},
-  {"Sn", 118.7100000000},
-  {"Sb", 121.7600000000},
-  {"Te", 127.6000000000},
-  {"I", 126.9044700000},
-  {"Xe", 131.2930000000},
-  {"Cs", 132.9054519600},
-  {"Ba", 137.3270000000},
-  {"La", 138.9054700000},
-  {"Ce", 140.1160000000},
-  {"Pr", 140.9076600000},
-  {"Nd", 144.2420000000},
-  {"Pm", 145},
-  {"Sm", 150.3600000000},
-  {"Eu", 151.9640000000},
-  {"Gd", 157.2500000000},
-  {"Tb", 158.9253500000},
-  {"Dy", 162.5000000000},
-  {"Ho", 164.9303300000},
-  {"Er", 167.2590000000},
-  {"Tm", 168.9342200000},
-  {"Yb", 173.0450000000},
-  {"Lu", 174.9668000000},
-  {"Hf", 178.4900000000},
-  {"Ta", 180.9478800000},
-  {"W", 183.8400000000},
-  {"Re", 186.2070000000},
-  {"Os", 190.2300000000},
-  {"Ir", 192.2170000000},
-  {"Pt", 195.0840000000},
-  {"Au", 196.9665690000},
-  {"Hg", 200.5920000000},
-  {"Tl", 204.3800000000},
-  {"Pb", 207.2000000000},
-  {"Bi", 208.9804000000},
-  {"Po", 210},
-  {"At", 210},
-  {"Rn", 222},
-  {"Fr", 223},
-  {"Ra", 226},
-  {"Ac", 227},
-  {"Th", 232.0377000000},
-  {"Pa", 231.0358800000},
-  {"U", 238.0289100000},
-  {"Np", 237},
-  {"Pu", 244},
-  {"Am", 243},
-  {"Cm", 247},
-  {"Bk", 247},
-  {"Cf", 251},
-  {"Es", 252},
-  {"Fm", 257},
-  {"Md", 258},
-  {"No", 259},
-  {"Lr", 262}};
+#include <algorithm>
 
 MC_Ensemble_SGC::MC_Ensemble_SGC(
-  const char** param,
-  int num_param,
+  const std::vector<std::string>& tokens,
   int num_steps_mc_input,
   bool is_vcsgc_input,
-  std::vector<std::string>& species_input,
   std::vector<int>& types_input,
   std::vector<int>& num_atoms_species_input,
   std::vector<double>& mu_or_phi_input,
-  double kappa_input)
-  : MC_Ensemble(param, num_param)
+  double kappa_input,
+  const std::string& potential_file_name)
+  : MC_Ensemble(tokens, potential_file_name)
 {
-  num_steps_mc = num_steps_mc_input;
-  is_vcsgc = is_vcsgc_input;
-  species = species_input;
-  types = types_input;
-  num_atoms_species = num_atoms_species_input;
-  mu_or_phi = mu_or_phi_input;
-  kappa = kappa_input;
-  NN_ij.resize(1);
-  NL_ij.resize(1000);
+  allocate_swap_workspace();
+  num_steps_mc_ = num_steps_mc_input;
+  is_vcsgc_ = is_vcsgc_input;
+  types_ = types_input;
+  num_atoms_species_ = num_atoms_species_input;
+  mu_or_phi_ = mu_or_phi_input;
+  kappa_ = kappa_input;
+  NN_ij_.resize(1);
+  NL_ij_.resize(1000);
 }
 
-MC_Ensemble_SGC::~MC_Ensemble_SGC(void) { mc_output.close(); }
+MC_Ensemble_SGC::~MC_Ensemble_SGC(void) { mc_output_.close(); }
 
 static __global__ void get_types(
   const int N,
@@ -301,20 +199,9 @@ static __global__ void gpu_flip(
 {
   g_type[i] = type_j;
   g_mass[i] = mass_j;
-  g_vx[i] *= mass_scaler; // momentum conservation
+  g_vx[i] *= mass_scaler; // preserve the transmuted atom's kinetic energy
   g_vy[i] *= mass_scaler;
   g_vz[i] *= mass_scaler;
-}
-
-bool MC_Ensemble_SGC::allowed_species(std::string& species_found)
-{
-  for (int k = 0; k < species.size(); ++k) {
-    if (species[k] == species_found) {
-      index_old_species = k;
-      return true;
-    }
-  }
-  return false;
 }
 
 void MC_Ensemble_SGC::compute(
@@ -326,14 +213,14 @@ void MC_Ensemble_SGC::compute(
   int grouping_method,
   int group_id)
 {
-  if (check_if_small_box(nep_energy.paramb.rc_radial_max, box)) {
+  if (check_if_small_box(nep_energy_.paramb.rc_radial_max, box)) {
     printf("Cannot use small box for MCMD.\n");
     exit(1);
   }
 
-  if (type_before.size() < atom.number_of_atoms) {
-    type_before.resize(atom.number_of_atoms);
-    type_after.resize(atom.number_of_atoms);
+  if (type_before_.size() < static_cast<size_t>(atom.number_of_atoms)) {
+    type_before_.resize(atom.number_of_atoms);
+    type_after_.resize(atom.number_of_atoms);
   }
 
   int group_size =
@@ -341,157 +228,160 @@ void MC_Ensemble_SGC::compute(
   std::uniform_int_distribution<int> r1(0, group_size - 1);
 
   int num_accepted = 0;
-  for (int step = 0; step < num_steps_mc; ++step) {
+  for (int step = 0; step < num_steps_mc_; ++step) {
     int i = -1;
     int type_i = -1;
-    std::string species_found;
-    while (!allowed_species(species_found)) {
+    int index_old_species;
+    do {
       i = grouping_method >= 0
             ? groups[grouping_method]
-                .cpu_contents[groups[grouping_method].cpu_size_sum[group_id] + r1(rng)]
-            : r1(rng);
-      species_found = atom.cpu_atom_symbol[i];
+                .cpu_contents[groups[grouping_method].cpu_size_sum[group_id] + r1(rng_)]
+            : r1(rng_);
       type_i = atom.cpu_type[i];
-    }
+      index_old_species = std::find(types_.begin(), types_.end(), type_i) - types_.begin();
+    } while (index_old_species == static_cast<int>(types_.size()));
 
-    int type_j = type_i;
-    std::uniform_int_distribution<int> rand_int2(0, types.size() - 1);
-    while (type_j == type_i) {
-      index_new_species = rand_int2(rng);
-      type_j = types[index_new_species];
-    }
+    int type_j;
+    int index_new_species;
+    std::uniform_int_distribution<int> rand_int2(0, types_.size() - 1);
+    do {
+      index_new_species = rand_int2(rng_);
+      type_j = types_[index_new_species];
+    } while (type_j == type_i);
 
-    CHECK(gpuMemset(NN_ij.data(), 0, sizeof(int)));
+    CHECK(gpuMemset(NN_ij_.data(), 0, sizeof(int)));
     get_neighbors_of_i<<<(atom.number_of_atoms - 1) / 64 + 1, 64>>>(
       atom.number_of_atoms,
       box,
       i,
-      nep_energy.paramb.rc_radial_max * nep_energy.paramb.rc_radial_max,
+      nep_energy_.paramb.rc_radial_max * nep_energy_.paramb.rc_radial_max,
       atom.position_per_atom.data(),
       atom.position_per_atom.data() + atom.number_of_atoms,
       atom.position_per_atom.data() + atom.number_of_atoms * 2,
-      NN_ij.data(),
-      NL_ij.data());
+      NN_ij_.data(),
+      NL_ij_.data());
     GPU_CHECK_KERNEL
 
     int NN_ij_cpu;
-    NN_ij.copy_to_host(&NN_ij_cpu);
+    NN_ij_.copy_to_host(&NN_ij_cpu);
 
     get_types<<<(atom.number_of_atoms - 1) / 64 + 1, 64>>>(
-      atom.number_of_atoms, i, type_j, atom.type.data(), type_before.data(), type_after.data());
+      atom.number_of_atoms, i, type_j, atom.type.data(), type_before_.data(), type_after_.data());
     GPU_CHECK_KERNEL
 
     find_local_types<<<(NN_ij_cpu - 1) / 64 + 1, 64>>>(
       NN_ij_cpu,
-      NL_ij.data(),
-      type_before.data(),
-      type_after.data(),
-      local_type_before.data(),
-      local_type_after.data());
+      NL_ij_.data(),
+      type_before_.data(),
+      type_after_.data(),
+      local_type_before_.data(),
+      local_type_after_.data());
     GPU_CHECK_KERNEL
 
-    CHECK(gpuMemset(NN_radial.data(), 0, sizeof(int) * NN_radial.size()));
-    CHECK(gpuMemset(NN_angular.data(), 0, sizeof(int) * NN_angular.size()));
+    CHECK(gpuMemset(NN_radial_.data(), 0, sizeof(int) * NN_radial_.size()));
+    CHECK(gpuMemset(NN_angular_.data(), 0, sizeof(int) * NN_angular_.size()));
     create_inputs_for_energy_calculator<<<(atom.number_of_atoms - 1) / 64 + 1, 64>>>(
       atom.number_of_atoms,
       NN_ij_cpu,
-      NL_ij.data(),
+      NL_ij_.data(),
       box,
-      nep_energy.paramb.rc_radial_max * nep_energy.paramb.rc_radial_max,
-      nep_energy.paramb.rc_angular_max * nep_energy.paramb.rc_angular_max,
+      nep_energy_.paramb.rc_radial_max * nep_energy_.paramb.rc_radial_max,
+      nep_energy_.paramb.rc_angular_max * nep_energy_.paramb.rc_angular_max,
       atom.position_per_atom.data(),
       atom.position_per_atom.data() + atom.number_of_atoms,
       atom.position_per_atom.data() + atom.number_of_atoms * 2,
-      type_before.data(),
-      type_after.data(),
-      NN_radial.data(),
-      NN_angular.data(),
-      t2_radial_before.data(),
-      t2_radial_after.data(),
-      t2_angular_before.data(),
-      t2_angular_after.data(),
-      x12_radial.data(),
-      y12_radial.data(),
-      z12_radial.data(),
-      x12_angular.data(),
-      y12_angular.data(),
-      z12_angular.data());
+      type_before_.data(),
+      type_after_.data(),
+      NN_radial_.data(),
+      NN_angular_.data(),
+      t2_radial_before_.data(),
+      t2_radial_after_.data(),
+      t2_angular_before_.data(),
+      t2_angular_after_.data(),
+      x12_radial_.data(),
+      y12_radial_.data(),
+      z12_radial_.data(),
+      x12_angular_.data(),
+      y12_angular_.data(),
+      z12_angular_.data());
     GPU_CHECK_KERNEL
 
-    nep_energy.find_energy(
+    nep_energy_.find_energy(
       NN_ij_cpu,
-      NN_radial.data(),
-      NN_angular.data(),
-      local_type_before.data(),
-      t2_radial_before.data(),
-      t2_angular_before.data(),
-      x12_radial.data(),
-      y12_radial.data(),
-      z12_radial.data(),
-      x12_angular.data(),
-      y12_angular.data(),
-      z12_angular.data(),
-      pe_before.data());
+      NN_radial_.data(),
+      NN_angular_.data(),
+      local_type_before_.data(),
+      t2_radial_before_.data(),
+      t2_angular_before_.data(),
+      x12_radial_.data(),
+      y12_radial_.data(),
+      z12_radial_.data(),
+      x12_angular_.data(),
+      y12_angular_.data(),
+      z12_angular_.data(),
+      pe_before_.data());
 
-    nep_energy.find_energy(
+    nep_energy_.find_energy(
       NN_ij_cpu,
-      NN_radial.data(),
-      NN_angular.data(),
-      local_type_after.data(),
-      t2_radial_after.data(),
-      t2_angular_after.data(),
-      x12_radial.data(),
-      y12_radial.data(),
-      z12_radial.data(),
-      x12_angular.data(),
-      y12_angular.data(),
-      z12_angular.data(),
-      pe_after.data());
+      NN_radial_.data(),
+      NN_angular_.data(),
+      local_type_after_.data(),
+      t2_radial_after_.data(),
+      t2_angular_after_.data(),
+      x12_radial_.data(),
+      y12_radial_.data(),
+      z12_radial_.data(),
+      x12_angular_.data(),
+      y12_angular_.data(),
+      z12_angular_.data(),
+      pe_after_.data());
 
     std::vector<float> pe_before_cpu(NN_ij_cpu);
     std::vector<float> pe_after_cpu(NN_ij_cpu);
-    pe_before.copy_to_host(pe_before_cpu.data(), NN_ij_cpu);
-    pe_after.copy_to_host(pe_after_cpu.data(), NN_ij_cpu);
+    pe_before_.copy_to_host(pe_before_cpu.data(), NN_ij_cpu);
+    pe_after_.copy_to_host(pe_after_cpu.data(), NN_ij_cpu);
     float pe_before_total = 0.0f;
     float pe_after_total = 0.0f;
     for (int n = 0; n < NN_ij_cpu; ++n) {
       pe_before_total += pe_before_cpu[n];
       pe_after_total += pe_after_cpu[n];
     }
-    // printf("        per-atom energy before swapping = %g eV.\n", pe_before_total / NN_ij_cpu);
-    // printf("        per-atom energy after swapping = %g eV.\n", pe_after_total / NN_ij_cpu);
-    float energy_difference = pe_after_total - pe_before_total;
+    double energy_difference = pe_after_total - pe_before_total;
 
-    if (!is_vcsgc) {
-      energy_difference += mu_or_phi[index_new_species] - mu_or_phi[index_old_species];
+    if (!is_vcsgc_) {
+      energy_difference += mu_or_phi_[index_new_species] - mu_or_phi_[index_old_species];
     } else {
       energy_difference +=
-        kappa * K_B * temperature / group_size *
-        (group_size * (mu_or_phi[index_new_species] - mu_or_phi[index_old_species]) +
-         2 * (num_atoms_species[index_new_species] - num_atoms_species[index_old_species]) + 1.0);
+        kappa_ * K_B * temperature / group_size *
+        (group_size * (mu_or_phi_[index_new_species] - mu_or_phi_[index_old_species]) +
+         2 * (num_atoms_species_[index_new_species] - num_atoms_species_[index_old_species]) + 2.0);
     }
 
     std::uniform_real_distribution<float> r2(0, 1);
-    float random_number = r2(rng);
-    float probability = exp(-energy_difference / (K_B * temperature));
+    float random_number = r2(rng_);
+    double energy_change = energy_difference;
+    energy_change += nep_energy_.energy_reference[type_j] - nep_energy_.energy_reference[type_i];
+    float probability = exp(-energy_change / (K_B * temperature));
 
     if (random_number < probability) {
       ++num_accepted;
 
-      ++num_atoms_species[index_new_species];
-      --num_atoms_species[index_old_species];
+      ++num_atoms_species_[index_new_species];
+      --num_atoms_species_[index_old_species];
 
+      --atom.cpu_type_size[type_i];
+      ++atom.cpu_type_size[type_j];
       atom.cpu_type[i] = type_j;
-      atom.cpu_atom_symbol[i] = species[index_new_species];
+      const auto& symbol = atom.type_symbols[type_j];
       double mass_old = atom.cpu_mass[i];
-      double mass_new = MASS_TABLE.at(species[index_new_species]);
+      double mass_new = Atom::default_mass(symbol);
       atom.cpu_mass[i] = mass_new;
 
       gpu_flip<<<1, 1>>>(
         i,
         type_j,
         mass_new,
-        mass_old / mass_new,
+        sqrt(mass_old / mass_new),
         atom.type.data(),
         atom.mass.data(),
         atom.velocity_per_atom.data(),
@@ -500,9 +390,9 @@ void MC_Ensemble_SGC::compute(
     }
   }
 
-  mc_output << md_step << "  " << num_accepted / double(num_steps_mc) << " ";
-  for (int t = 0; t < types.size(); ++t) {
-    mc_output << num_atoms_species[t] / double(atom.number_of_atoms) << " ";
+  mc_output_ << md_step << "  " << num_accepted / double(num_steps_mc_) << " ";
+  for (size_t t = 0; t < types_.size(); ++t) {
+    mc_output_ << num_atoms_species_[t] / double(group_size) << " ";
   }
-  mc_output << std::endl;
+  mc_output_ << std::endl;
 }

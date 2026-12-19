@@ -2,76 +2,138 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #pragma once
 #include "model/box.cuh"
 #include "model/group.cuh"
+#include "utilities/gpu_scan.cuh"
 #include "utilities/gpu_vector.cuh"
+#include <climits>
+#include <cmath>
+
+constexpr double NEIGHBOR_SKIN = 1.0;
+
+inline double get_buffered_cell_size(double radius)
+{
+  return 0.5 * std::nextafter(static_cast<float>(radius), INFINITY);
+}
+
+inline float get_buffered_cutoff_square(double radius)
+{
+  return std::nextafter(static_cast<float>(radius * radius), INFINITY);
+}
+
+struct BoxDeformation {
+  double matrix[9];
+
+  double displacement_limit(const Box& box, const Box& reference, double radius, double skin)
+  {
+    double distortion_squared = 0.0;
+    for (int row = 0; row < 3; ++row) {
+      for (int col = 0; col < 3; ++col) {
+        double value = 0.0;
+        for (int k = 0; k < 3; ++k) {
+          value += (box.cpu_h[row * 3 + k] - reference.cpu_h[row * 3 + k]) *
+                   reference.cpu_h[9 + k * 3 + col];
+        }
+        matrix[row * 3 + col] = value;
+        distortion_squared += value * value;
+      }
+    }
+    return 0.5 * (skin - radius * std::sqrt(distortion_squared));
+  }
+
+  __device__ void subtract(double x, double y, double z, double& dx, double& dy, double& dz) const
+  {
+    dx -= matrix[0] * x + matrix[1] * y + matrix[2] * z;
+    dy -= matrix[3] * x + matrix[4] * y + matrix[5] * z;
+    dz -= matrix[6] * x + matrix[7] * y + matrix[8] * z;
+  }
+};
+
+int get_neighbor_sort_limit();
+int grow_neighbor_capacity(int required, int limit);
+void report_neighbor_error(const char* message);
 
 void find_cell_list(
+  const int N,
   const double rc,
   const int* num_bins,
   Box& box,
   const GPU_Vector<double>& position_per_atom,
-  GPU_Vector<int>& cell_count,
-  GPU_Vector<int>& cell_count_sum,
-  GPU_Vector<int>& cell_contents);
-
-void find_neighbor(
-  const int N1,
-  const int N2,
-  double rc,
-  Box& box,
-  const GPU_Vector<int>& type,
-  const GPU_Vector<double>& position_per_atom,
+  GPU_Exclusive_Scan& scan,
   GPU_Vector<int>& cell_count,
   GPU_Vector<int>& cell_count_sum,
   GPU_Vector<int>& cell_contents,
-  GPU_Vector<int>& NN,
-  GPU_Vector<int>& NL);
+  int* status = nullptr);
 
-// For ILP
-void find_neighbor_ilp(
-  const int N1,
-  const int N2,
+void find_neighbor(
+  const int N,
   double rc,
-  double big_ilp_cutoff_square,
   Box& box,
-  const int* group_label,
-  const GPU_Vector<int>& type,
   const GPU_Vector<double>& position_per_atom,
+  GPU_Exclusive_Scan& scan,
   GPU_Vector<int>& cell_count,
   GPU_Vector<int>& cell_count_sum,
   GPU_Vector<int>& cell_contents,
   GPU_Vector<int>& NN,
   GPU_Vector<int>& NL,
-  GPU_Vector<int>& big_ilp_NN,
-  GPU_Vector<int>& big_ilp_NL);
+  int* required_capacity = nullptr,
+  bool include_cutoff = false);
 
-// for SW
-void find_neighbor_SW(
-  const int N1,
-  const int N2,
-  double rc,
-  Box& box,
-  const int* group_label,
-  const GPU_Vector<int>& type,
-  const GPU_Vector<double>& position_per_atom,
-  GPU_Vector<int>& cell_count,
-  GPU_Vector<int>& cell_count_sum,
-  GPU_Vector<int>& cell_contents,
-  GPU_Vector<int>& NN,
-  GPU_Vector<int>& NL);
+static __device__ void
+get_neighbor_cell_offset_range(const int pbc, const int num_bins, int& begin, int& end)
+{
+  if (pbc) {
+    const int count = num_bins < 5 ? num_bins : 5;
+    begin = -(count / 2);
+    end = begin + count;
+  } else {
+    begin = 0;
+    end = 1;
+  }
+}
+
+static __device__ int get_cell_index(double coordinate, int bins, int* status = nullptr)
+{
+  if (!isfinite(coordinate)) {
+    if (status) {
+      atomicExch(status, INT_MAX);
+    }
+    return 0;
+  }
+  if (bins == 1) {
+    return 0;
+  }
+  double index = floor(coordinate);
+  if (!(index >= -bins && index < 2.0 * bins)) {
+    index = fmod(index, static_cast<double>(bins));
+  }
+  if (index >= bins) {
+    index -= bins;
+  }
+  const int cell = static_cast<int>(index);
+  return cell < 0 ? cell + bins : cell;
+}
+
+static __device__ int get_neighbor_cell_index(int cell, int offset, int bins)
+{
+  if (offset > 0 && cell >= bins - offset) {
+    return cell - (bins - offset);
+  }
+  const int index = cell + offset;
+  return index < 0 ? index + bins : index;
+}
 
 static __device__ void find_cell_id(
   const Box& box,
@@ -85,30 +147,19 @@ static __device__ void find_cell_id(
   int& cell_id_x,
   int& cell_id_y,
   int& cell_id_z,
-  int& cell_id)
+  int& cell_id,
+  int* status = nullptr)
 {
   const double sx = box.cpu_h[9] * x + box.cpu_h[10] * y + box.cpu_h[11] * z;
   const double sy = box.cpu_h[12] * x + box.cpu_h[13] * y + box.cpu_h[14] * z;
   const double sz = box.cpu_h[15] * x + box.cpu_h[16] * y + box.cpu_h[17] * z;
-  cell_id_x = floor(sx * box.thickness_x * rc_inv);
-  cell_id_y = floor(sy * box.thickness_y * rc_inv);
-  cell_id_z = floor(sz * box.thickness_z * rc_inv);
-
-  while (cell_id_x < 0)
-    cell_id_x += nx;
-  while (cell_id_x >= nx)
-    cell_id_x -= nx;
-  while (cell_id_y < 0)
-    cell_id_y += ny;
-  while (cell_id_y >= ny)
-    cell_id_y -= ny;
-  while (cell_id_z < 0)
-    cell_id_z += nz;
-  while (cell_id_z >= nz)
-    cell_id_z -= nz;
+  cell_id_x = get_cell_index(sx * box.thickness_x * rc_inv, nx, status);
+  cell_id_y = get_cell_index(sy * box.thickness_y * rc_inv, ny, status);
+  cell_id_z = get_cell_index(sz * box.thickness_z * rc_inv, nz, status);
   cell_id = cell_id_x + nx * cell_id_y + nx * ny * cell_id_z;
 }
 
+// The rank-based sort requires unique atom indices in each neighbor list.
 static __global__ void gpu_sort_neighbor_list(const int N, const int* NN, int* NL)
 {
   int bid = blockIdx.x;
@@ -138,23 +189,61 @@ class Neighbor
 public:
   GPU_Vector<int> NN, NL; // global neighbor list
   void initialize(const double rc, const int num_atoms, const int num_neighbors);
+  void invalidate() { valid_ = false; }
   void find_neighbor_global(
+    const int N,
     const double rc,
-    Box& box, 
-    const GPU_Vector<int>& type, 
-    const GPU_Vector<double>& position_per_atom);
+    Box& box,
+    const GPU_Vector<double>& position_per_atom,
+    int* required_capacity = nullptr);
   void find_local_neighbor_from_global(
+    const int N,
     const double rc,
-    Box& box, 
+    Box& box,
     const GPU_Vector<double>& position_per_atom,
     GPU_Vector<int>& NN_local,
     GPU_Vector<int>& NL_local);
 
 private:
-  double skin = 1.0;              // skin distance
-  GPU_Vector<int> cell_count;     // for cell list
-  GPU_Vector<int> cell_count_sum; // for cell list
-  GPU_Vector<int> cell_contents;  // for cell list
-  GPU_Vector<double> x0, y0, z0;  // for checking atom distance
-  int check_atom_distance(Box& box, const double* x, const double* y, const double* z);
+  GPU_Vector<int> changed_;
+  GPU_Exclusive_Scan cell_scan_;
+  GPU_Vector<int> cell_count_;      // for cell list
+  GPU_Vector<int> cell_count_sum_;  // for cell list
+  GPU_Vector<int> cell_contents_;   // for cell list
+  GPU_Vector<double> x0_, y0_, z0_; // for checking atom distance
+  Box box_at_build_{};
+  double cutoff_at_build_ = 0.0;
+  bool valid_ = false;
+  int check_atom_distance(
+    const int N,
+    const double rc,
+    const Box& box,
+    const double* x,
+    const double* y,
+    const double* z);
+};
+
+class NeighborManager
+{
+public:
+  void initialize(const double rc, const int num_atoms, const int num_neighbors);
+  void initialize_auto(const double rc, const int num_atoms);
+  void update(const int N, Box& box, const GPU_Vector<double>& position_per_atom);
+  void invalidate() { neighbor_.invalidate(); }
+  const GPU_Vector<int>& get_candidate_NN() const;
+  const GPU_Vector<int>& get_candidate_NL() const;
+  void find_local_neighbor(
+    const int N,
+    const double rc,
+    Box& box,
+    const GPU_Vector<double>& position_per_atom,
+    GPU_Vector<int>& NN_local,
+    GPU_Vector<int>& NL_local);
+
+private:
+  void check_cutoff(const double requested_cutoff) const;
+  Neighbor neighbor_;
+  GPU_Vector<int> required_capacity_;
+  double rc_ = 0.0;
+  bool initialized_ = false;
 };

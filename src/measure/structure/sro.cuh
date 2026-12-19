@@ -1,0 +1,85 @@
+/*
+    Copyright 2017 Zheyong Fan and GPUMD development team
+    This file is part of GPUMD.
+    GPUMD is free software: you can redistribute it and/or modify
+    it under the terms of the GNU Lesser General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+    GPUMD is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+#include "measure/action.cuh"
+#include "utilities/gpu_scan.cuh"
+#include "utilities/gpu_vector.cuh"
+#include <cstdio>
+#include <string>
+#include <vector>
+
+class Atom;
+class Box;
+class Force;
+class Group;
+class Integrate;
+
+class SRO : public Action
+{
+public:
+  SRO(const std::vector<std::string>& tokens, const Atom& atom);
+
+  void pre_run(
+    const int number_of_steps,
+    const double time_step,
+    Integrate& integrate,
+    std::vector<Group>& group,
+    Atom& atom,
+    Box& box,
+    Force& force) override;
+
+  void end_of_step(
+    const int number_of_steps,
+    const int step,
+    const double global_time,
+    Integrate& integrate,
+    std::vector<Group>& group,
+    Atom& atom,
+    Box& box,
+    GPU_Vector<double>& thermo,
+    Force& force) override;
+
+  void post_run(
+    const int number_of_steps,
+    const double time_step,
+    Integrate& integrate,
+    Atom& atom,
+    Box& box) override;
+
+private:
+  static constexpr int MAX_SHELLS_ = 16;
+
+  struct SRO_Para {
+    int num_types = 0;
+    int num_shells = 0;
+    double rc_max = 0.0;
+    double rc_square[MAX_SHELLS_];
+  };
+
+  int sampling_interval_ = 100;
+  FILE* fid_ = nullptr;
+  SRO_Para para_;
+  std::vector<double> cutoffs_;
+  GPU_Vector<double> rc_square_gpu_;
+  GPU_Vector<unsigned long long> pair_counts_;
+  GPU_Exclusive_Scan cell_scan_;
+  GPU_Vector<int> cell_count_;
+  GPU_Vector<int> cell_count_sum_;
+  GPU_Vector<int> cell_contents_;
+
+  void parse(const std::vector<std::string>& tokens, const Atom& atom);
+  void find_sro(Box& box, const GPU_Vector<int>& type, const GPU_Vector<double>& position);
+};

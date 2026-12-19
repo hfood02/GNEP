@@ -2,58 +2,69 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #pragma once
 #include "ensemble.cuh"
 #include "utilities/gpu_macro.cuh"
+#include <string>
 #ifdef USE_HIP
-  #include <hiprand/hiprand_kernel.h>
+#include <hiprand/hiprand_kernel.h>
 #else
-  #include <curand_kernel.h>
+#include <curand_kernel.h>
 #endif
 
 class Ensemble_LAN : public Ensemble
 {
 public:
   Ensemble_LAN();
-  Ensemble_LAN(int, int, double, double);
-  Ensemble_LAN(int, int, double*, int, int, int, int, int, int, double, double, double);
-  Ensemble_LAN(int, int, double*, int, double*, double*, double, double, double);
-  virtual ~Ensemble_LAN(void);
+  Ensemble_LAN(const std::vector<std::string>& tokens, const std::vector<Group>& group);
 
-  virtual void compute1(
+  double get_temperature1() const;
+  double get_temperature2() const;
+  static void remove_center_of_mass_velocity(
+    const GPU_Vector<double>& mass, GPU_Vector<double>& velocity_per_atom);
+
+  void initialize_run(
+    const double time_step, Atom& atom, Box& box, const std::vector<Group>& group) override;
+
+  void compute1(
     const double time_step,
+    const int step,
+    const int number_of_steps,
     const std::vector<Group>& group,
     Box& box,
     Atom& atom,
-    GPU_Vector<double>& thermo);
+    GPU_Vector<double>& thermo) override;
 
-  virtual void compute2(
+  void compute2(
     const double time_step,
+    const int step,
+    const int number_of_steps,
     const std::vector<Group>& group,
     Box& box,
     Atom& atom,
-    GPU_Vector<double>& thermo);
+    GPU_Vector<double>& thermo,
+    Force& force) override;
 
 protected:
-  int N_source, N_sink, offset_source, offset_sink;
-  bool use_region = false;
-  double source_region[6];
-  double sink_region[6];
-  double c1, c2, c2_source, c2_sink;
-  GPU_Vector<gpurandState> curand_states;
-  GPU_Vector<gpurandState> curand_states_source;
-  GPU_Vector<gpurandState> curand_states_sink;
+  int N_source_, N_sink_, offset_source_, offset_sink_;
+  bool use_region_ = false;
+  double source_region_[6];
+  double sink_region_[6];
+  double c1_, c2_, c2_source_, c2_sink_;
+  GPU_Vector<gpurandState> curand_states_;
+  GPU_Vector<gpurandState> curand_states_source_;
+  GPU_Vector<gpurandState> curand_states_sink_;
 
   void
   integrate_nvt_lan_half(const GPU_Vector<double>& mass, GPU_Vector<double>& velocity_per_atom);
@@ -68,4 +79,15 @@ protected:
     const GPU_Vector<double>& position_per_atom,
     const GPU_Vector<double>& mass,
     GPU_Vector<double>& velocity_per_atom);
+
+private:
+  enum class RunMode { NONE, NVT, HEAT_GROUP, HEAT_REGION };
+
+  void parse(const std::vector<std::string>& tokens, const std::vector<Group>& group);
+  void parse_heat_groups(const std::vector<std::string>& tokens, const std::vector<Group>& group);
+  void parse_heat_regions(const std::vector<std::string>& tokens);
+
+  RunMode run_mode_ = RunMode::NONE;
+  double temperature1_ = 0.0;
+  double temperature2_ = 0.0;
 };

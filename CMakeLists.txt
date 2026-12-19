@@ -22,27 +22,74 @@ file(GLOB GPUMD_SOURCES
     src/minimize/*.cu
     src/phonon/*.cu
     src/integrate/*.cu
+    src/integrate/*/*.cu
     src/mc/*.cu
     src/force/*.cu
+    src/force/*/*.cu
     src/measure/*.cu
+    src/measure/*/*.cu
     src/model/*.cu
-    src/utilities/*.cu)
+    src/utilities/*.cu
+    src/utilities/*/*.cu)
 add_executable(gpumd ${GPUMD_SOURCES})
 target_include_directories(gpumd PRIVATE src)
-target_link_libraries(gpumd PRIVATE CUDA::cublas CUDA::cusolver CUDA::cufft)
+target_link_libraries(gpumd PRIVATE CUDA::cublas CUDA::cusolver CUDA::cufft Threads::Threads)
 
 # --- nep ---
 file(GLOB NEP_SOURCES
     src/main_nep/*.cu
-    src/utilities/*.cu)
+    src/main_nep/*/*.cu
+    src/utilities/*.cu
+    src/utilities/*/*.cu)
 add_executable(nep ${NEP_SOURCES})
 target_include_directories(nep PRIVATE src)
 target_link_libraries(nep PRIVATE CUDA::cublas CUDA::cusolver CUDA::cufft)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.5")
+        # CMake 3.24 does not provide the NVRTC static imported targets.
+        # Find archives in the selected toolkit, not another CUDA installation.
+        find_library(NEP_NVRTC_STATIC NAMES nvrtc_static
+            HINTS "${CUDAToolkit_LIBRARY_DIR}" "${CUDAToolkit_TARGET_DIR}/lib"
+            NO_DEFAULT_PATH REQUIRED NO_CACHE)
+        find_library(NEP_NVRTC_BUILTINS_STATIC NAMES nvrtc-builtins_static
+            HINTS "${CUDAToolkit_LIBRARY_DIR}" "${CUDAToolkit_TARGET_DIR}/lib"
+            NO_DEFAULT_PATH REQUIRED NO_CACHE)
+        find_library(NEP_NVPTXCOMPILER_STATIC NAMES nvptxcompiler_static
+            HINTS "${CUDAToolkit_LIBRARY_DIR}" "${CUDAToolkit_TARGET_DIR}/lib"
+            NO_DEFAULT_PATH REQUIRED NO_CACHE)
+        target_link_libraries(nep PRIVATE
+            "${NEP_NVRTC_STATIC}" "${NEP_NVRTC_BUILTINS_STATIC}" "${NEP_NVPTXCOMPILER_STATIC}"
+            CUDA::cuda_driver Threads::Threads ${CMAKE_DL_LIBS} rt)
+
+        add_executable(nep_jit_embed EXCLUDE_FROM_ALL src/main_nep/common/embed_nep_jit.cpp)
+        set(NEP_JIT_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/src/main_nep/common/nep_jit_sources.txt")
+        set(NEP_JIT_HEADER "${CMAKE_CURRENT_BINARY_DIR}/nep_jit_sources_generated.cuh")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NEP_JIT_MANIFEST}")
+        file(STRINGS "${NEP_JIT_MANIFEST}" NEP_JIT_FILES)
+        list(TRANSFORM NEP_JIT_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/src/")
+        add_custom_command(OUTPUT "${NEP_JIT_HEADER}"
+            COMMAND $<TARGET_FILE:nep_jit_embed> "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                "${NEP_JIT_MANIFEST}" "${NEP_JIT_HEADER}"
+            DEPENDS nep_jit_embed "${NEP_JIT_MANIFEST}" ${NEP_JIT_FILES}
+            VERBATIM)
+        target_sources(nep PRIVATE "${NEP_JIT_HEADER}")
+        target_include_directories(nep BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+endif()
+
+# --- nesk ---
+file(GLOB NESK_SOURCES src/main_nesk/*.cu)
+add_executable(nesk ${NESK_SOURCES}
+    src/utilities/error.cu
+    src/utilities/main_common.cu)
+target_include_directories(nesk PRIVATE src)
+target_link_libraries(nesk PRIVATE CUDA::cublas CUDA::cusolver)
 
 # --- gnep (optional, build with: cmake --build . --target gnep) ---
 file(GLOB GNEP_SOURCES
     src/main_gnep/*.cu
-    src/utilities/*.cu)
+    src/utilities/*.cu
+    src/utilities/*/*.cu)
 add_executable(gnep EXCLUDE_FROM_ALL ${GNEP_SOURCES})
 target_include_directories(gnep PRIVATE src)
 target_link_libraries(gnep PRIVATE CUDA::cublas CUDA::cusolver CUDA::cufft Threads::Threads)

@@ -1,8 +1,7 @@
 ###########################################################
 # Note: 
 # 1) You can modify -arch=sm_60 according to 
-#    your GPU architecture. For compute capability < 6.0,
-#    need to add -DUSE_KEPLER to CFLAGS.
+#    your GPU architecture.
 # 2) For Windows systems, if you get errors like 
 #    c1xx : fatal error C1083: Cannot open source file: ...
 #    You can consider removing -Xcompiler "/wd 4819"
@@ -17,17 +16,18 @@
 CC = nvcc
 CUDA_ARCH=-arch=sm_60
 WARN_FLAGS = -Wall -Wextra
-WARN_FLAGS += -Wno-sign-compare -Wno-unused-parameter
-WARN_FLAGS += -Wnull-dereference -Wstringop-overflow -Wstringop-truncation -Wrestrict
-WARN_FLAGS += -Wduplicated-cond -Wduplicated-branches -Wlogical-op
-WARN_FLAGS += -Wsequence-point -Wswitch-default
-WARN_FLAGS += -Wcast-align -Wcast-qual -Wvla
-WARN_FLAGS += -Wformat -Wformat-security -Wformat-overflow -Wformat-truncation
+WARN_FLAGS += -Wnull-dereference -Wformat-security
+WARN_FLAGS += -Wduplicated-cond -Wlogical-op
+WARN_FLAGS += -Wcast-qual -Wvla
 ifdef OS # For Windows with the cl.exe compiler
 CFLAGS = -O3 $(CUDA_ARCH)
+# nvcc supports -MMD only on Linux.
+DEPFLAGS = -MD
 else # For linux
 CFLAGS = -std=c++14 -O3 $(CUDA_ARCH) -Xcompiler="$(WARN_FLAGS)"
+DEPFLAGS = -MMD
 endif
+DEPFLAGS += -MP -MF $(basename $@).d -MT $@
 ifeq ($(GNEP_TEST_DIAGNOSTICS),1)
 CFLAGS += -DGNEP_TEST_DIAGNOSTICS
 endif
@@ -37,8 +37,22 @@ endif
 INC = -I./
 LDFLAGS = 
 LIBS = -lcublas -lcusolver -lcufft
+NESK_LIBS = -lcublas -lcusolver
+NEP_LIBS =
+GNEP_LIBS =
 ifndef OS
 LIBS += -lpthread
+NEP_NVRTC_SUPPORTED := $(shell $(CC) --version 2>/dev/null | awk '/release/ {split($$5,v,"."); if (v[1]>11 || (v[1]==11 && v[2]+0>=5)) print "yes"}')
+ifeq ($(NEP_NVRTC_SUPPORTED),yes)
+NEP_CUDA_BIN := $(shell dirname "$$(readlink -f "$$(command -v $(firstword $(CC)))")")
+NEP_LIBS += -L"$(NEP_CUDA_BIN)/../lib64" -L"$(NEP_CUDA_BIN)/../lib64/stubs" \
+            -lnvrtc_static -lnvrtc-builtins_static -lnvptxcompiler_static -lcuda -lpthread -ldl -lrt
+NEP_JIT_MANIFEST := main_nep/common/nep_jit_sources.txt
+NEP_JIT_GENERATOR := nep_jit_embed
+NEP_JIT_FILES := $(shell cat $(NEP_JIT_MANIFEST))
+NEP_JIT_HEADER := nep_jit_sources_generated.cuh
+endif
+GNEP_LIBS += -lpthread
 endif
 
 
@@ -50,17 +64,29 @@ SOURCES_GPUMD =                   \
 	$(wildcard minimize/*.cu)     \
 	$(wildcard phonon/*.cu)       \
 	$(wildcard integrate/*.cu)    \
+	$(wildcard integrate/*/*.cu) \
 	$(wildcard mc/*.cu)           \
 	$(wildcard force/*.cu)        \
+	$(wildcard force/*/*.cu)      \
 	$(wildcard measure/*.cu)      \
+	$(wildcard measure/*/*.cu)      \
 	$(wildcard model/*.cu)        \
-	$(wildcard utilities/*.cu)
+	$(wildcard utilities/*.cu)   \
+	$(wildcard utilities/*/*.cu)
 SOURCES_NEP =                     \
 	$(wildcard main_nep/*.cu)     \
-	$(wildcard utilities/*.cu)
+	$(wildcard main_nep/*/*.cu)   \
+	$(wildcard utilities/*.cu)   \
+	$(wildcard utilities/*/*.cu)
 SOURCES_GNEP =                     \
 	$(wildcard main_gnep/*.cu)     \
-	$(wildcard utilities/*.cu)
+	$(wildcard utilities/*.cu)   \
+	$(wildcard utilities/*/*.cu)
+
+SOURCES_NESK =                    \
+	$(wildcard main_nesk/*.cu)    \
+	utilities/error.cu           \
+	utilities/main_common.cu
 
 
 ###########################################################
@@ -69,49 +95,48 @@ SOURCES_GNEP =                     \
 ifdef OS # For Windows with the cl.exe compiler
 OBJ_GPUMD = $(SOURCES_GPUMD:.cu=.obj)
 OBJ_NEP = $(SOURCES_NEP:.cu=.obj)
+OBJ_NESK = $(SOURCES_NESK:.cu=.obj)
 OBJ_GNEP = $(SOURCES_GNEP:.cu=.obj)
 else
 OBJ_GPUMD = $(SOURCES_GPUMD:.cu=.o)
 OBJ_NEP = $(SOURCES_NEP:.cu=.o)
+OBJ_NESK = $(SOURCES_NESK:.cu=.o)
 OBJ_GNEP = $(SOURCES_GNEP:.cu=.o)
 endif
 
 
 ###########################################################
-# headers
+# compiler-generated header dependencies
 ###########################################################
-HEADERS =                         \
-	$(wildcard utilities/*.cuh)   \
-	$(wildcard main_gpumd/*.cuh)  \
-	$(wildcard integrate/*.cuh)   \
-	$(wildcard mc/*.cuh)          \
-	$(wildcard minimize/*.cuh)    \
-	$(wildcard force/*.cuh)       \
-	$(wildcard measure/*.cuh)     \
-	$(wildcard model/*.cuh)       \
-	$(wildcard phonon/*.cuh)      \
-	$(wildcard main_nep/*.cuh)    \
-	$(wildcard main_gnep/*.cuh)
+OBJECTS = $(sort $(OBJ_GPUMD) $(OBJ_NEP) $(OBJ_NESK) $(OBJ_GNEP))
+DEPFILES = $(addsuffix .d,$(basename $(OBJECTS)))
 
 
 ###########################################################
 # executables
 ###########################################################
-all: gpumd nep gnep
+all: gpumd nep nesk gnep
+
 gpumd: $(OBJ_GPUMD)
 	$(CC) $(LDFLAGS) $^ -o $@ $(LIBS)
 	@echo =================================================
 	@echo The gpumd executable is successfully compiled!
 	@echo =================================================
 nep: $(OBJ_NEP)
-	$(CC) $(LDFLAGS) $^ -o $@ $(LIBS)
+	$(CC) $(LDFLAGS) $^ -o $@ $(LIBS) $(NEP_LIBS)
 	@echo =================================================
 	@echo The nep executable is successfully compiled!
 	@echo =================================================
 gnep: $(OBJ_GNEP)
-	$(CC) $(LDFLAGS) $^ -o $@ $(LIBS)
+	$(CC) $(LDFLAGS) $^ -o $@ $(LIBS) $(GNEP_LIBS)
 	@echo =================================================
 	@echo The gnep executable is successfully compiled!
+	@echo =================================================
+
+nesk: $(OBJ_NESK)
+	$(CC) $(LDFLAGS) $^ -o $@ $(NESK_LIBS)
+	@echo =================================================
+	@echo The nesk executable is successfully compiled!
 	@echo =================================================
 
 
@@ -119,52 +144,32 @@ gnep: $(OBJ_GNEP)
 # rules for building object files
 ###########################################################
 ifdef OS # for Windows
-integrate/%.obj: integrate/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-mc/%.obj: mc/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-minimize/%.obj: minimize/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-force/%.obj: force/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-measure/%.obj: measure/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-main_gpumd/%.obj: main_gpumd/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-utilities/%.obj: utilities/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-model/%.obj: model/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-phonon/%.obj: phonon/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-main_nep/%.obj: main_nep/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-main_gnep/%.obj: main_gnep/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+$(OBJECTS): %.obj: %.cu
+	$(CC) $(CFLAGS) $(INC) $(DEPFLAGS) -c $< -o $@
 else # for Linux
-integrate/%.o: integrate/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-mc/%.o: mc/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-minimize/%.o: minimize/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-force/%.o: force/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-measure/%.o: measure/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-main_gpumd/%.o: main_gpumd/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-utilities/%.o: utilities/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-model/%.o: model/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-phonon/%.o: phonon/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-main_nep/%.o: main_nep/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
-main_gnep/%.o: main_gnep/%.cu $(HEADERS)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+$(OBJECTS): %.o: %.cu
+	$(CC) $(CFLAGS) $(INC) $(DEPFLAGS) -c $< -o $@
 endif
+
+# Generate the embedded source header before compiling the NVRTC translation unit.
+ifndef OS
+ifeq ($(NEP_NVRTC_SUPPORTED),yes)
+main_nep/common/nep_compile.o: $(NEP_JIT_HEADER)
+$(NEP_JIT_GENERATOR): main_nep/common/embed_nep_jit.cpp
+	$(CXX) $(CXXFLAGS) -std=c++14 -O2 $< -o $@
+$(NEP_JIT_HEADER): $(NEP_JIT_GENERATOR) $(NEP_JIT_MANIFEST) $(NEP_JIT_FILES)
+	./$(NEP_JIT_GENERATOR) . $(NEP_JIT_MANIFEST) $@
+endif
+endif
+
+# Rebuild objects whose dependency files are missing, including older builds.
+$(foreach obj,$(OBJECTS),$(if $(wildcard $(basename $(obj)).d),,$(obj))): FORCE
+
+.PHONY: all clean FORCE
+FORCE:
+
+# Keep dependency targets after all so they cannot change the default goal.
+-include $(wildcard $(DEPFILES))
 
 
 ###########################################################
@@ -172,7 +177,7 @@ endif
 ###########################################################
 clean:
 ifdef OS
-	del /s *.obj *.exp *.lib *.exe
+	del /s *.obj *.d *.exp *.lib *.exe
 else
-	rm -f */*.o gpumd nep gnep
+	rm -f */*.o */*/*.o */*.d */*/*.d gpumd nep gnep nesk nep_jit_embed nep_jit_sources_generated.cuh
 endif

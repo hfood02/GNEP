@@ -2,19 +2,24 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
 Interface to the PLUMED plugin: https://www.plumed.org
+
+Major contributors:
+  Jintu Zhang: Initial implementation.
+  Zheyong Fan: Corrected biased dynamics and pressure.
+  Pengchao Zhang: Whole-path PIMD biasing support.
 ------------------------------------------------------------------------------*/
 
 #ifdef USE_PLUMED
@@ -25,6 +30,8 @@ Interface to the PLUMED plugin: https://www.plumed.org
 #include "utilities/gpu_macro.cuh"
 #include "utilities/gpu_vector.cuh"
 #include "utilities/read_file.cuh"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #define E_C 1.602176634E-19 // Elementary charge
@@ -77,49 +84,85 @@ void PLUMED::pre_run(
   Box& box,
   Force& force)
 {
-  n_atom = atom.number_of_atoms;
-  cpu_b_vector = std::vector<double>(9);
-  cpu_v_vector = std::vector<double>(9);
-  cpu_m_vector = std::vector<double>(3 * n_atom);
-  cpu_f_vector = std::vector<double>(3 * n_atom);
-  cpu_q_vector = std::vector<double>(3 * n_atom);
-  memcpy(cpu_m_vector.data(), atom.cpu_mass.data(), n_atom * sizeof(double));
+  n_atom_ = atom.number_of_atoms;
+  if (uses_path_bias()) {
+    prepare_path(integrate, atom, box);
+  }
+  cpu_b_vector_ = std::vector<double>(9);
+  cpu_v_vector_ = std::vector<double>(9);
+  if (uses_path_bias()) {
+    cpu_m_vector_ = std::vector<double>(n_atom_);
+    for (int i = 0; i < n_atom_; ++i) {
+      cpu_m_vector_[i] = atom.cpu_mass[i % physical_atoms_];
+    }
+  } else {
+    cpu_m_vector_ = std::vector<double>(3 * n_atom_);
+    memcpy(cpu_m_vector_.data(), atom.cpu_mass.data(), n_atom_ * sizeof(double));
+  }
+  cpu_f_vector_ = std::vector<double>(3 * n_atom_);
+  cpu_q_vector_ = std::vector<double>(3 * n_atom_);
 
-  init(time_step, integrate.temperature);
+  temperature_ramp_ = uses_path_bias() && integrate.get_type() == EnsembleType::PIMD &&
+                      integrate.get_temperature1() != integrate.get_temperature2();
+  const double init_temperature =
+    uses_path_bias() ? integrate.get_temperature2() : integrate.get_temperature();
+  init(time_step, init_temperature);
 }
 
-PLUMED::PLUMED(const char** param, int num_param)
+PLUMED::PLUMED(const std::vector<std::string>& tokens)
 {
-  parse(param, num_param);
+  parse(tokens);
   action_name = "plumed";
 }
 
-void PLUMED::parse(const char** param, int num_param)
+void PLUMED::parse(const std::vector<std::string>& tokens)
 {
   use_plumed = 1;
-  memset(input_file, 0, 80);
   if (!plumed_installed()) {
     PRINT_INPUT_ERROR("PLUMED not installed!\n");
   }
-  if (num_param != 4) {
-    PRINT_INPUT_ERROR("plumed should have 3 parameters.");
+  const size_t num_tokens = tokens.size();
+  if (num_tokens != 4) {
+    if ((num_tokens != 6 && num_tokens != 8) || tokens[4] != "path_integral") {
+      PRINT_INPUT_ERROR("Expected plumed <file> <interval> <restart> [path_integral <mode>].");
+    }
+    if (tokens[5] == "coordinate_mean" && num_tokens == 6) {
+      path_mode_ = PathMode::coordinate_mean;
+      contraction_ = 0.0;
+    } else if (tokens[5] == "cv_mean") {
+      path_mode_ = PathMode::cv_mean;
+      contraction_ = 1.0;
+      if (
+        num_tokens == 8 &&
+        (tokens[6] != "path_contraction" || !is_valid_real(tokens[7], &contraction_) ||
+         !std::isfinite(contraction_) || contraction_ < 0.0 || contraction_ > 1.0)) {
+        PRINT_INPUT_ERROR("path_contraction must be a finite number in [0,1].");
+      }
+    } else {
+      PRINT_INPUT_ERROR("Expected coordinate_mean or cv_mean with optional path_contraction.");
+    }
   }
-  sprintf(input_file, "%s", param[1]);
-  sprintf(output_file, "%s.out", param[1]);
-  if (!is_valid_int(param[2], &interval)) {
+  input_file_ = tokens[1];
+  output_file_ = input_file_ + ".out";
+  if (!is_valid_int(tokens[2], &interval)) {
     PRINT_INPUT_ERROR("plumed invoke interval should be an integer.");
   }
   if (interval <= 0) {
     PRINT_INPUT_ERROR("plumed invoke interval should > 0.");
   }
-  if (!is_valid_int(param[3], &restart)) {
+  if (!is_valid_int(tokens[3], &restart_)) {
     PRINT_INPUT_ERROR("plumed restart parameter should be 0 or 1.");
   }
   printf("Use PLUMED for this run.\n");
-  printf("    input  file: '%s'.\n", input_file);
-  printf("    output file: '%s'.\n", output_file);
+  printf("    input  file: '%s'.\n", input_file_.c_str());
+  printf("    output file: '%s'.\n", output_file_.c_str());
   printf("    invoke freq: every %d steps.\n", interval);
-  if (restart) {
+  if (path_mode_ == PathMode::coordinate_mean) {
+    printf("    path mode  : coordinate_mean.\n");
+  } else if (path_mode_ == PathMode::cv_mean) {
+    printf("    path mode  : cv_mean (path_contraction = %g).\n", contraction_);
+  }
+  if (restart_) {
     printf("    will restart calculations from old files.\n");
   }
 }
@@ -127,9 +170,9 @@ void PLUMED::parse(const char** param, int num_param)
 void PLUMED::init(const double ts, const double T)
 {
   step = 0;
-  time_step = ts;
+  time_step_ = ts;
 
-  const char engine_name[7] = "GPUMD\0";                // my name
+  const char* engine_name = "GPUMD";                    // my name
   const double KbT = K_B * T;                           // eV
   const double time_unit = TIME_UNIT_CONVERSION / 1000; // natural -> ps
   const double mass_unit = 1.0;                         // amu. -> amu.
@@ -137,81 +180,88 @@ void PLUMED::init(const double ts, const double T)
   const double length_unit = 0.1;                       // Ang -> nm
   const double charge_unit = 1.0;                       // e -> e
 
-  plumed_main = plumed_create();
-  plumed_cmd(plumed_main, "setKbT", &KbT);
-  plumed_cmd(plumed_main, "setMDEngine", engine_name);
-  plumed_cmd(plumed_main, "setMDTimeUnits", &time_unit);
-  plumed_cmd(plumed_main, "setMDMassUnits", &mass_unit);
-  plumed_cmd(plumed_main, "setMDEnergyUnits", &energy_unit);
-  plumed_cmd(plumed_main, "setMDLengthUnits", &length_unit);
-  plumed_cmd(plumed_main, "setMDChargeUnits", &charge_unit);
-  plumed_cmd(plumed_main, "setPlumedDat", input_file);
-  plumed_cmd(plumed_main, "setLogFile", output_file);
-  plumed_cmd(plumed_main, "setTimestep", &time_step);
-  plumed_cmd(plumed_main, "setRestart", &restart);
-  plumed_cmd(plumed_main, "setNatoms", &n_atom);
-  plumed_cmd(plumed_main, "init", NULL);
+  plumed_main_ = plumed_create();
+  if (!uses_path_bias()) {
+    plumed_cmd(plumed_main_, "setKbT", &KbT);
+  }
+  plumed_cmd(plumed_main_, "setMDEngine", engine_name);
+  plumed_cmd(plumed_main_, "setMDTimeUnits", &time_unit);
+  plumed_cmd(plumed_main_, "setMDMassUnits", &mass_unit);
+  plumed_cmd(plumed_main_, "setMDEnergyUnits", &energy_unit);
+  plumed_cmd(plumed_main_, "setMDLengthUnits", &length_unit);
+  plumed_cmd(plumed_main_, "setMDChargeUnits", &charge_unit);
+  // PLUMED thermal actions initialize once. During a temperature ramp they
+  // require an explicit reference TEMP in the PLUMED input.
+  if (uses_path_bias() && !temperature_ramp_) {
+    plumed_cmd(plumed_main_, "setKbT", &KbT);
+  }
+  plumed_cmd(plumed_main_, "setPlumedDat", input_file_.c_str());
+  plumed_cmd(plumed_main_, "setLogFile", output_file_.c_str());
+  plumed_cmd(plumed_main_, "setTimestep", &time_step_);
+  plumed_cmd(plumed_main_, "setRestart", &restart_);
+  plumed_cmd(plumed_main_, "setNatoms", &n_atom_);
+  plumed_cmd(plumed_main_, "init", NULL);
 }
 
 void PLUMED::calculate(int plumed_step, Box& box, Atom& atom)
 {
-  atom.force_per_atom.copy_to_host(cpu_f_vector.data());
-  atom.position_per_atom.copy_to_host(cpu_q_vector.data());
+  atom.force_per_atom.copy_to_host(cpu_f_vector_.data());
+  atom.position_per_atom.copy_to_host(cpu_q_vector_.data());
 
-  cpu_b_vector[0] = box.cpu_h[0];
-  cpu_b_vector[1] = box.cpu_h[3];
-  cpu_b_vector[2] = box.cpu_h[6];
-  cpu_b_vector[3] = box.cpu_h[1];
-  cpu_b_vector[4] = box.cpu_h[4];
-  cpu_b_vector[5] = box.cpu_h[7];
-  cpu_b_vector[6] = box.cpu_h[2];
-  cpu_b_vector[7] = box.cpu_h[5];
-  cpu_b_vector[8] = box.cpu_h[8];
+  cpu_b_vector_[0] = box.cpu_h[0];
+  cpu_b_vector_[1] = box.cpu_h[3];
+  cpu_b_vector_[2] = box.cpu_h[6];
+  cpu_b_vector_[3] = box.cpu_h[1];
+  cpu_b_vector_[4] = box.cpu_h[4];
+  cpu_b_vector_[5] = box.cpu_h[7];
+  cpu_b_vector_[6] = box.cpu_h[2];
+  cpu_b_vector_[7] = box.cpu_h[5];
+  cpu_b_vector_[8] = box.cpu_h[8];
 
-  fill(cpu_v_vector.begin(), cpu_v_vector.end(), 0.0);
-  stop_flag = 0;
+  std::fill(cpu_v_vector_.begin(), cpu_v_vector_.end(), 0.0);
+  stop_flag_ = 0;
 
-  plumed_cmd(plumed_main, "setStep", &plumed_step);
-  plumed_cmd(plumed_main, "setMasses", cpu_m_vector.data());
-  plumed_cmd(plumed_main, "setBox", cpu_b_vector.data());
-  plumed_cmd(plumed_main, "setVirial", cpu_v_vector.data());
-  plumed_cmd(plumed_main, "setForcesX", &(cpu_f_vector.data()[0 * n_atom]));
-  plumed_cmd(plumed_main, "setForcesY", &(cpu_f_vector.data()[1 * n_atom]));
-  plumed_cmd(plumed_main, "setForcesZ", &(cpu_f_vector.data()[2 * n_atom]));
-  plumed_cmd(plumed_main, "setPositionsX", &(cpu_q_vector.data()[0 * n_atom]));
-  plumed_cmd(plumed_main, "setPositionsY", &(cpu_q_vector.data()[1 * n_atom]));
-  plumed_cmd(plumed_main, "setPositionsZ", &(cpu_q_vector.data()[2 * n_atom]));
-  plumed_cmd(plumed_main, "setStopFlag", &stop_flag);
-  plumed_cmd(plumed_main, "prepareCalc", NULL);
-  plumed_cmd(plumed_main, "performCalc", NULL);
-  plumed_cmd(plumed_main, "getBias", &bias_energy);
+  plumed_cmd(plumed_main_, "setStep", &plumed_step);
+  plumed_cmd(plumed_main_, "setMasses", cpu_m_vector_.data());
+  plumed_cmd(plumed_main_, "setBox", cpu_b_vector_.data());
+  plumed_cmd(plumed_main_, "setVirial", cpu_v_vector_.data());
+  plumed_cmd(plumed_main_, "setForcesX", &(cpu_f_vector_.data()[0 * n_atom_]));
+  plumed_cmd(plumed_main_, "setForcesY", &(cpu_f_vector_.data()[1 * n_atom_]));
+  plumed_cmd(plumed_main_, "setForcesZ", &(cpu_f_vector_.data()[2 * n_atom_]));
+  plumed_cmd(plumed_main_, "setPositionsX", &(cpu_q_vector_.data()[0 * n_atom_]));
+  plumed_cmd(plumed_main_, "setPositionsY", &(cpu_q_vector_.data()[1 * n_atom_]));
+  plumed_cmd(plumed_main_, "setPositionsZ", &(cpu_q_vector_.data()[2 * n_atom_]));
+  plumed_cmd(plumed_main_, "setStopFlag", &stop_flag_);
+  plumed_cmd(plumed_main_, "prepareCalc", NULL);
+  plumed_cmd(plumed_main_, "performCalc", NULL);
+  plumed_cmd(plumed_main_, "getBias", &bias_energy_);
 
-  atom.force_per_atom.copy_from_host(cpu_f_vector.data());
+  atom.force_per_atom.copy_from_host(cpu_f_vector_.data());
 
   // PLUMED and GPUMD use opposite virial sign conventions. Distribute the
   // global PLUMED bias virial uniformly over atoms so that the total virial
   // seen by the GPUMD pressure/barostat is correct without dividing by the
   // pre-existing physical virial.
-  gpu_add_plumed_virial<<<(n_atom - 1) / 128 + 1, 128>>>(
-    n_atom,
-    -cpu_v_vector[0],
-    -cpu_v_vector[4],
-    -cpu_v_vector[8],
-    -cpu_v_vector[1],
-    -cpu_v_vector[2],
-    -cpu_v_vector[5],
-    -cpu_v_vector[3],
-    -cpu_v_vector[6],
-    -cpu_v_vector[7],
-    atom.virial_per_atom.data() + n_atom * 0,
-    atom.virial_per_atom.data() + n_atom * 1,
-    atom.virial_per_atom.data() + n_atom * 2,
-    atom.virial_per_atom.data() + n_atom * 3,
-    atom.virial_per_atom.data() + n_atom * 4,
-    atom.virial_per_atom.data() + n_atom * 5,
-    atom.virial_per_atom.data() + n_atom * 6,
-    atom.virial_per_atom.data() + n_atom * 7,
-    atom.virial_per_atom.data() + n_atom * 8);
+  gpu_add_plumed_virial<<<(n_atom_ - 1) / 128 + 1, 128>>>(
+    n_atom_,
+    -cpu_v_vector_[0],
+    -cpu_v_vector_[4],
+    -cpu_v_vector_[8],
+    -cpu_v_vector_[1],
+    -cpu_v_vector_[2],
+    -cpu_v_vector_[5],
+    -cpu_v_vector_[3],
+    -cpu_v_vector_[6],
+    -cpu_v_vector_[7],
+    atom.virial_per_atom.data() + n_atom_ * 0,
+    atom.virial_per_atom.data() + n_atom_ * 1,
+    atom.virial_per_atom.data() + n_atom_ * 2,
+    atom.virial_per_atom.data() + n_atom_ * 3,
+    atom.virial_per_atom.data() + n_atom_ * 4,
+    atom.virial_per_atom.data() + n_atom_ * 5,
+    atom.virial_per_atom.data() + n_atom_ * 6,
+    atom.virial_per_atom.data() + n_atom_ * 7,
+    atom.virial_per_atom.data() + n_atom_ * 8);
   GPU_CHECK_KERNEL
 }
 
@@ -225,7 +275,12 @@ void PLUMED::setup_force(
 {
   if (interval == 1) {
     step = 0;
-    calculate(step, box, atom);
+    if (!uses_path_bias()) {
+      calculate(step, box, atom);
+    } else {
+      memcpy(initial_box_h_, box.cpu_h, 9 * sizeof(double));
+      calculate_path(step, box);
+    }
   }
 }
 
@@ -239,23 +294,32 @@ void PLUMED::post_force(
   Force& force)
 {
   if (interval == 1) {
+    if (uses_path_bias()) {
+      if (time_step != this->time_step_) {
+        PRINT_INPUT_ERROR("PLUMED path bias requires a constant timestep.");
+      }
+      if (!variable_cell_ && memcmp(initial_box_h_, box.cpu_h, 9 * sizeof(double)) != 0) {
+        PRINT_INPUT_ERROR("PLUMED path bias does not support external box deformation.");
+      }
+    }
     step = step_input + 1;
-    calculate(step, box, atom);
+    if (!uses_path_bias()) {
+      calculate(step, box, atom);
+    } else {
+      calculate_path(step, box);
+    }
   }
 }
 
 void PLUMED::end_of_step(
   const int number_of_steps,
-  int step_input,
-  const int fixed_group,
-  const int move_group,
+  const int step_input,
   const double global_time,
-  const double temperature,
   Integrate& integrate,
-  Box& box,
   std::vector<Group>& group,
-  GPU_Vector<double>& thermo,
   Atom& atom,
+  Box& box,
+  GPU_Vector<double>& thermo,
   Force& force)
 {
   // interval = 1 is handled by setup_force() and post_force() so the PLUMED
@@ -271,16 +335,11 @@ void PLUMED::end_of_step(
 }
 
 void PLUMED::post_run(
-  Atom& atom,
-  Box& box,
-  Integrate& integrate,
-  const int number_of_steps,
-  const double time_step,
-  const double temperature)
+  const int number_of_steps, const double time_step, Integrate& integrate, Atom& atom, Box& box)
 {
   if (use_plumed == 1) {
     use_plumed = 0;
-    plumed_finalize(plumed_main);
+    plumed_finalize(plumed_main_);
   }
 }
 

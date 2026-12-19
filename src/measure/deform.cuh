@@ -2,24 +2,26 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #pragma once
 #include "action.cuh"
+#include <string>
+#include <vector>
 
 class Deform : public Action
 {
 public:
-  Deform(const char** param, int num_param);
+  Deform(const std::vector<std::string>& tokens);
 
   int get_deform_x() const;
   int get_deform_y() const;
@@ -28,7 +30,7 @@ public:
   int get_deform_xz() const;
   int get_deform_yz() const;
 
-  virtual void pre_run(
+  void pre_run(
     const int number_of_steps,
     const double time_step,
     Integrate& integrate,
@@ -37,7 +39,7 @@ public:
     Box& box,
     Force& force) override;
 
-  virtual void post_integrate1(
+  void post_integrate1(
     const int step,
     const double time_step,
     Integrate& integrate,
@@ -47,9 +49,9 @@ public:
     Force& force) override;
 
 private:
-  void parse(const char** param, int num_param);
-  void parse_legacy(const char** param, int num_param);
-  void parse_general(const char** param, int num_param);
+  void parse(const std::vector<std::string>& tokens);
+  void parse_legacy(const std::vector<std::string>& tokens);
+  void parse_general(const std::vector<std::string>& tokens);
 
   bool use_legacy_format_ = false;
   int deform_component_[6] = {0, 0, 0, 0, 0, 0};
