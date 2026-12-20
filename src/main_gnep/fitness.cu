@@ -26,8 +26,6 @@ Major contributors:
 #include "utilities/gpu_vector.cuh"
 #include "utilities/nep_io/nep_model_file.cuh"
 
-#include "least_square.cuh"
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -107,6 +105,12 @@ Fitness::Fitness(Parameters& para, Adam* adam) : optimizer(adam)
 
   std::vector<Structure> structures_train;
   read_structures(true, para, structures_train);
+  if (structures_train.empty()) {
+    PRINT_INPUT_ERROR("train.xyz: expected at least one configuration.");
+  }
+  if (para.prediction == 0) {
+    optimizer->initialize_parameters(para, structures_train);
+  }
   num_batches = (structures_train.size() - 1) / para.batch_size + 1;
   maximum_steps = num_batches * maximum_epochs;
   printf("Number of devices = %d\n", deviceCount);
@@ -119,8 +123,6 @@ Fitness::Fitness(Parameters& para, Adam* adam) : optimizer(adam)
 
   train_set.resize(num_batches);
   batch_indices.resize(num_batches);
-  batch_type_sums.resize(num_batches);
-  batch_energies.resize(num_batches);
   std::vector<GNEPDeviceCapacity> capacities(deviceCount);
   int count = 0;
   for (int batch_id = 0; batch_id < num_batches; ++batch_id) {
@@ -211,16 +213,11 @@ Fitness::Fitness(Parameters& para, Adam* adam) : optimizer(adam)
       print_line_2();
     }
 
-    batch_type_sums[batch_id].assign(para.num_types, 0);
     for (int configuration_index = batch_begin; configuration_index < count;
          ++configuration_index) {
       const Structure& structure = structures_train[configuration_index];
       batch.num_atoms += structure.num_atom;
       batch.virial_components += structure.has_virial ? 6 : 0;
-      batch_energies[batch_id] += structure.energy;
-      for (const int type : structure.type) {
-        ++batch_type_sums[batch_id][type];
-      }
     }
     int batch_max_radial_neighbors = 0;
     int batch_max_angular_neighbors = 0;
@@ -420,27 +417,6 @@ void Fitness::compute(Parameters& para)
   CHECK(cudaGetDeviceCount(&deviceCount));
 
   if (para.prediction == 0) {
-    if (para.energy_shift) {
-      CHECK(cudaSetDevice(0));
-      computeMultiBatchEnergyShiftUniform(
-        para.num_types,
-        num_batches,
-        batch_type_sums,
-        batch_energies,
-        para.energy_shift_gpu.data(),
-        false); // Is it output in detail
-
-      std::vector<float> energy_per_type_host(para.num_types);
-      CHECK(cudaMemcpy(
-        energy_per_type_host.data(),
-        para.energy_shift_gpu.data(),
-        sizeof(float) * para.num_types,
-        cudaMemcpyDeviceToHost));
-      for (int i = 0; i < para.num_types; ++i) {
-        printf("biased %d initialization of neural networks = %f\n", i, energy_per_type_host[i]);
-      }
-      print_line_2();
-    }
     printf(
       "%-8s%-13s%-13s%-13s%-13s%-13s%-13s%-13s%-15s%-10s\n",
       "Epoch",
@@ -454,7 +430,6 @@ void Fitness::compute(Parameters& para)
       "Learning-Rate",
       "Time(s)");
 
-    optimizer->initialize_parameters(para);
     float* parameters = optimizer->get_parameters();
 #ifdef GNEP_TEST_DIAGNOSTICS
     write_diagnostic_values(

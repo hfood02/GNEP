@@ -26,6 +26,7 @@ Major contributors:
 
 #include "adam.cuh"
 #include "device_guard.cuh"
+#include "least_square.cuh"
 #include "parameters.cuh"
 #include "utilities/error.cuh"
 #include <chrono>
@@ -215,7 +216,8 @@ static __global__ void gpu_create_paramters(
       float std = sqrt(2.0f / (num_neurons1 + 1));
       g_parameters[n] = curand_normal(&state) * std;
     } else {
-      float mean = energy_shift[type_idx];
+      // The forward pass subtracts this bias from the atomic energy.
+      float mean = -energy_shift[type_idx];
       g_parameters[n] = mean + 0.01f * curand_normal(&state);
     }
   } else if (n < number_of_variables) {
@@ -226,11 +228,18 @@ static __global__ void gpu_create_paramters(
   }
 }
 
-void Adam::initialize_parameters(Parameters& para)
+void Adam::initialize_parameters(Parameters& para, const std::vector<Structure>& structures)
 {
   DeviceGuard guard(0);
   FILE* fid_restart = fopen("gnep.restart", "r");
   if (fid_restart == NULL) {
+    if (para.energy_shift) {
+      const auto shifts = fit_energy_shifts(structures, para.num_types);
+      para.energy_shift_gpu.copy_from_host(shifts.data());
+      for (int t = 0; t < para.num_types; ++t) {
+        printf("Energy shift for %s = %.9g eV/atom\n", para.elements[t].c_str(), shifts[t]);
+      }
+    }
     gpu_create_paramters<<<(number_of_variables - 1) / 128 + 1, 128>>>(
       para.dim,
       para.num_types,

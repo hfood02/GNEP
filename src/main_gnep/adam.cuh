@@ -21,6 +21,7 @@
 
 class Fitness;
 class Parameters;
+struct Structure;
 
 class Adam
 {
@@ -32,7 +33,8 @@ public:
   void update(float lr, const std::vector<float>& gradients); // Update moments and parameters
   float* get_parameters();                                    // get current parameters pointer
   void output_parameters();                                   // Output parameters
-  void initialize_parameters(Parameters& para);               // Initialize optimizer parameters
+  void initialize_parameters(
+    Parameters& para, const std::vector<Structure>& structures); // Initialize optimizer parameters
 #ifdef GNEP_TEST_DIAGNOSTICS
   void copy_moments_to_host(std::vector<float>& first, std::vector<float>& second);
 #endif
