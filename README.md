@@ -57,6 +57,50 @@ seed                20260831  # optional reproducible initialization and shuffle
 
 ```
 
+## Energy reference initialization
+
+For fresh training, `energy_shift 1` fits one reference energy per element
+to the training configurations. The default, `energy_shift 0`, keeps random
+initialization. The fit uses a separate row for every configuration, regardless
+of batch size or GPU assignment. It minimizes the sum of the squares of
+
+```text
+weight * (sum_t(count_t * reference_t) - total_energy) / number_of_atoms
+```
+
+The double-precision SVD gives the minimum-norm solution for dependent
+compositions and a zero shift for missing elements. The network subtracts
+the output bias, so each bias starts at the negative of the fitted reference
+plus its usual random perturbation. The training labels are unchanged.
+Loading `gnep.restart` or predicting with `nep.txt` skips the fit.
+
+### Effect on training loss
+
+The GST example below compares `energy_shift 0` and `energy_shift 1` with
+the same executable and data split (2,633 training and 673 test structures).
+Each pair used the same A100 and seed. The lines show the median of column 2
+of `loss.out` over seeds 1234567, 20261219 and 42. Shading spans the three
+runs. Both axes use logarithmic scales.
+
+![GST training loss with and without energy reference initialization](./local/gnep-energy-shift-loss.png)
+
+| Batch | Epoch 1, off | Epoch 1, on | Epoch 200, off | Epoch 200, on |
+|---:|---:|---:|---:|---:|
+| 1 | 2.73762 | 1.09420 | 0.36340 | 0.36481 |
+| 2 | 3.08555 | 1.15744 | 0.35987 | 0.36219 |
+| 4 | 3.48199 | 1.20472 | 0.36399 | 0.36770 |
+| 2633 | 5.49697 | 1.78094 | 1.39978 | 0.85144 |
+
+With these settings the fit lowered the first-epoch loss at every batch size.
+By epoch 200 the full-batch loss was 39% lower, while the mini-batch medians
+were 0.4–1.0% higher. Each epoch uses one update for the full batch and up
+to 2,633 updates for mini-batches. The training loss accumulates errors before
+each update. Evaluate the saved model on held-out structures to assess accuracy.
+
+The comparison used `type 3 Ge Sb Te`, `cutoff 6 4`, `n_max 4 4`,
+`basis_size 8 8`, `l_max 4`, `neuron 30`, `start_lr 0.002`, and
+energy, force and virial loss weights of 1, 2 and 0.1, respectively.
+
 ## Global batch size and multi-GPU efficiency
 
 `batch` is the number of complete configurations used by one global Adam
