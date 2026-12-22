@@ -500,7 +500,7 @@ void Fitness::compute(Parameters& para)
       if (para.lr_restart_enable) {
         update_learning_rate_cos_restart(lr, step, num_batches, para);
       } else {
-        update_learning_rate_cos(lr, step, num_batches);
+        update_learning_rate_cos(lr, step, num_batches, para.lr_shoulder);
       }
       const auto step_begin = std::chrono::steady_clock::now();
       std::vector<std::thread> workers;
@@ -668,7 +668,7 @@ void Fitness::compute(Parameters& para)
   }
 }
 
-void Fitness::update_learning_rate_cos(float& lr, int step, int num_batches)
+void Fitness::update_learning_rate_cos(float& lr, int step, int num_batches, bool shoulder)
 {
   const int warmup_epochs = 1;
   const int warmup_steps = warmup_epochs * num_batches;
@@ -680,6 +680,10 @@ void Fitness::update_learning_rate_cos(float& lr, int step, int num_batches)
   }
   progress = float(step - warmup_steps) / (maximum_steps - warmup_steps);
   smooth_progress = 0.5f * (1.0f + cosf(PI * progress));
+  if (shoulder) {
+    // Evaluate 1 - (1 - c)^2 without cancellation near the learning-rate floor.
+    smooth_progress += smooth_progress * (1.0f - smooth_progress);
+  }
   lr = stop_lr + (start_lr - stop_lr) * smooth_progress;
 }
 

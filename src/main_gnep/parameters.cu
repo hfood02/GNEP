@@ -45,6 +45,9 @@ Parameters::Parameters()
 
   set_default_parameters();
   read_gmlp_in();
+  if (is_lr_schedule_set && is_lr_cos_restart_set) {
+    PRINT_INPUT_ERROR("lr_schedule and lr_cos_restart cannot be used together.");
+  }
   if (is_zbl_set) {
     read_zbl_in();
   }
@@ -78,6 +81,7 @@ void Parameters::set_default_parameters()
   is_force_delta_set = false;
   is_use_typewise_cutoff_zbl_set = false;
   is_energy_shift_set = false;
+  is_lr_schedule_set = false;
   is_lr_cos_restart_set = false;
   is_seed_set = false;
 
@@ -107,6 +111,7 @@ void Parameters::set_default_parameters()
   seed = 1234567;
 
   // default for lr cosine restart scheduler
+  lr_shoulder = false;
   lr_restart_enable = 0;
   lr_warmup_epochs = 1;
   lr_restart_initial_period_epochs = 10;
@@ -410,7 +415,9 @@ void Parameters::report_inputs()
     printf("    (default) parameter seed = %d; batch shuffle is non-deterministic.\n", seed);
   }
 
-  // report lr cosine restart settings
+  if (is_lr_schedule_set) {
+    printf("    (input)   lr_schedule = %s.\n", lr_shoulder ? "shoulder" : "cosine");
+  }
   if (lr_restart_enable) {
     printf("    (input)   lr_cos_restart enabled.\n");
     printf("              warmup_epochs = %d.\n", lr_warmup_epochs);
@@ -482,6 +489,8 @@ void Parameters::parse_one_keyword(std::vector<std::string>& tokens)
     parse_energy_shift(param, num_param);
   } else if (strcmp(param[0], "output_descriptor") == 0) {
     parse_output_descriptor(param, num_param);
+  } else if (strcmp(param[0], "lr_schedule") == 0) {
+    parse_lr_schedule(param, num_param);
   } else if (strcmp(param[0], "lr_cos_restart") == 0) {
     parse_lr_cos_restart(param, num_param);
   } else if (strcmp(param[0], "seed") == 0) {
@@ -1001,6 +1010,18 @@ void Parameters::parse_output_descriptor(const char** param, int num_param)
   }
   if (output_descriptor < 0 || output_descriptor > 2) {
     PRINT_INPUT_ERROR("output_descriptor should >= 0 and <= 2.");
+  }
+}
+
+void Parameters::parse_lr_schedule(const char** param, int num_param)
+{
+  if (is_lr_schedule_set || num_param != 2) {
+    PRINT_INPUT_ERROR("lr_schedule expects one value and may be set only once.");
+  }
+  is_lr_schedule_set = true;
+  lr_shoulder = strcmp(param[1], "shoulder") == 0;
+  if (!lr_shoulder && strcmp(param[1], "cosine") != 0) {
+    PRINT_INPUT_ERROR("lr_schedule expects cosine or shoulder.");
   }
 }
 

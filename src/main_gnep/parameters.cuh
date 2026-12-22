@@ -66,7 +66,8 @@ public:
   int output_descriptor;
   int seed;
 
-  // learning rate scheduler (cosine annealing with warmup restarts)
+  // learning rate schedule
+  bool lr_shoulder;                     // use c(2-c) for the cosine decay factor c
   int lr_restart_enable;                // 0=off(use cosine), 1=on(use cosine with restarts)
   int lr_warmup_epochs;                 // warmup epochs before scheduler starts
   int lr_restart_initial_period_epochs; // initial restart period in epochs
@@ -95,6 +96,7 @@ public:
   bool is_zbl_set;
   bool is_use_typewise_cutoff_zbl_set;
   bool is_energy_shift_set;
+  bool is_lr_schedule_set;
   bool is_lr_cos_restart_set;
   bool is_seed_set;
 
@@ -164,6 +166,7 @@ private:
   void parse_use_typewise_cutoff_zbl(const char** param, int num_param);
   void parse_energy_shift(const char** param, int num_param);
   void parse_output_descriptor(const char** param, int num_param);
+  void parse_lr_schedule(const char** param, int num_param);
   void parse_lr_cos_restart(const char** param, int num_param);
   void parse_seed(const char** param, int num_param);
 };
