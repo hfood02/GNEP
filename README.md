@@ -50,12 +50,47 @@ neuron              70
 #weight_decay       0.0001  # Applicable to AdamW
 #start_lr           0.001
 #stop_lr            0.0000001
+#lr_schedule        shoulder          # default: cosine
 #lr_cos_restart     1 1 10 2.0 0.8   # minimal: lr_cos_restart 1
 batch               4     # global batch size across all visible GPUs
 epoch               400
 seed                20260831  # optional reproducible initialization and shuffle
 
 ```
+
+## Learning rate schedule
+
+GNEP uses one epoch of linear warmup followed by cosine decay by default.
+To keep the learning rate higher for longer without restarting it, add
+the following line to `gnep.in`:
+
+```text
+lr_schedule shoulder
+```
+
+Use `lr_schedule cosine` or omit the line for the default schedule.
+Specify `lr_schedule` at most once. For cosine annealing with warm restarts,
+use `lr_cos_restart 1` instead. GNEP rejects inputs containing both keywords,
+even if `lr_cos_restart` is set to `0`.
+
+Both schedules warm up from `stop_lr` toward `start_lr`. The first update
+after warmup uses `start_lr`. For a one-epoch run, only warmup applies.
+Let `t` count updates from zero after warmup and `T` be the total number
+of updates after warmup. At each update, GNEP computes
+
+```text
+c  = (1 + cos(pi * t / T)) / 2
+lr = stop_lr + (start_lr - stop_lr) * f
+```
+
+| Schedule | Decay factor `f` | Factor halfway through decay |
+|---|---|---:|
+| `cosine` (default) | `c` | 0.50 |
+| `shoulder` | `c * (2 - c)` | 0.75 |
+
+For example, with `start_lr 0.002` and `stop_lr 0.0000001`, the learning
+rate halfway through decay is approximately 0.001 for `cosine` and 0.0015
+for `shoulder`. Both schedules use the same peak rate and number of updates.
 
 ## Energy reference initialization
 
