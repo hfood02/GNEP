@@ -29,7 +29,11 @@ struct GNEPTrainingBatch {
   std::vector<Structure> output_structures;
   std::vector<Dataset> merged;
   std::vector<Dataset>& prediction_set() { return shards.size() == 1 ? shards : merged; }
-  std::vector<std::vector<int>> configuration_indices;
+  struct Configuration {
+    int device;
+    int local;
+  };
+  std::vector<Configuration> configuration_order;
   int num_configurations = 0;
   int num_atoms = 0;
   int virial_components = 0;

@@ -88,8 +88,8 @@ public:
     int n2,
     int device_id);
   void collect_errors(const Parameters& para, bool use_weight);
-  float mse_energy(bool use_weight) const;
-  float mse_virial(bool use_weight) const;
+  float energy_error(int n) const { return error_cpu[n]; }
+  float virial_error(int n) const { return has_virial[n] ? error_cpu[Nc + n] : 0.0f; }
   float force_error(int n) const { return error_cpu[2 * Nc + n]; }
 
 private:

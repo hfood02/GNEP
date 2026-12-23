@@ -472,25 +472,3 @@ void Dataset::collect_errors(const Parameters& para, bool use_weight)
   GPU_CHECK_KERNEL
   error_gpu.copy_to_host(error_cpu.data());
 }
-
-float Dataset::mse_energy(bool use_weight) const
-{
-  float sum = 0.0f;
-  for (int n = 0; n < Nc; ++n) {
-    float error = error_cpu[n];
-    sum += use_weight ? weight_cpu[n] * weight_cpu[n] * error : error;
-  }
-  return sum / Nc;
-}
-
-float Dataset::mse_virial(bool use_weight) const
-{
-  float sum = 0.0f;
-  for (int n = 0; n < Nc; ++n) {
-    if (has_virial[n]) {
-      float error = error_cpu[Nc + n];
-      sum += use_weight ? weight_cpu[n] * weight_cpu[n] * error : error;
-    }
-  }
-  return sum_virial_Nc ? sum / (6 * sum_virial_Nc) : 0.0f;
-}

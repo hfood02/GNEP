@@ -137,7 +137,8 @@ Fitness::Fitness(Parameters& para, Adam* adam) : optimizer(adam)
     GNEPTrainingBatch& batch = train_set[batch_id];
     batch.num_configurations = batch_size;
     batch.shards = std::vector<Dataset>(active_devices);
-    batch.configuration_indices.resize(active_devices);
+    batch.configuration_order.resize(batch_size);
+    std::vector<std::vector<int>> configuration_indices(active_devices);
     if (active_devices > 1) {
       batch.output_structures.assign(
         structures_train.begin() + batch_begin, structures_train.begin() + count);
@@ -162,16 +163,14 @@ Fitness::Fitness(Parameters& para, Adam* adam) : optimizer(adam)
           target = device_id;
         }
       }
-      batch.configuration_indices[target].push_back(configuration_index);
+      configuration_indices[target].push_back(configuration_index);
       atom_load[target] += structures_train[configuration_index].num_atom;
     }
     for (int device_id = 0; device_id < active_devices; ++device_id) {
-      std::sort(
-        batch.configuration_indices[device_id].begin(),
-        batch.configuration_indices[device_id].end());
+      std::sort(configuration_indices[device_id].begin(), configuration_indices[device_id].end());
 #ifdef GNEP_TEST_DIAGNOSTICS
       FILE* shard_output = my_fopen("gnep_diagnostic_shards.tsv", "a");
-      for (const int configuration_index : batch.configuration_indices[device_id]) {
+      for (const int configuration_index : configuration_indices[device_id]) {
         fprintf(
           shard_output,
           "%d\t%d\t%d\t%d\n",
@@ -191,12 +190,14 @@ Fitness::Fitness(Parameters& para, Adam* adam) : optimizer(adam)
       printf(
         "Constructing shard on device %d: %zu configurations, %d atoms.\n",
         device_id,
-        batch.configuration_indices[device_id].size(),
+        configuration_indices[device_id].size(),
         atom_load[device_id]);
       CHECK(cudaSetDevice(device_id));
       std::vector<Structure> shard_structures;
-      shard_structures.reserve(batch.configuration_indices[device_id].size());
-      for (const int configuration_index : batch.configuration_indices[device_id]) {
+      shard_structures.reserve(configuration_indices[device_id].size());
+      for (const int configuration_index : configuration_indices[device_id]) {
+        batch.configuration_order[configuration_index - batch_begin] = {
+          device_id, static_cast<int>(shard_structures.size())};
         shard_structures.push_back(structures_train[configuration_index]);
       }
       batch.shards[device_id].construct(
@@ -535,22 +536,10 @@ void Fitness::compute(Parameters& para)
       const auto step_begin = std::chrono::steady_clock::now();
       evaluate_batch(para, parameters, batch, true);
 
-      double energy_error_sum = 0.0;
-      double force_error_sum = 0.0;
-      double virial_error_sum = 0.0;
       std::fill(reduced_gradient.begin(), reduced_gradient.end(), 0.0);
       for (int device_id = 0; device_id < static_cast<int>(batch.shards.size()); ++device_id) {
         Dataset& shard = batch.shards[device_id];
         shard.collect_errors(para, true);
-        energy_error_sum += shard.mse_energy(true) * shard.Nc;
-        // Rebuild the global force numerator from complete configuration
-        // shards. Division by 3*N_global happens only after all shards have
-        // contributed.
-        for (int configuration = 0; configuration < shard.Nc; ++configuration) {
-          const double weight = shard.weight_cpu[configuration];
-          force_error_sum += weight * weight * shard.force_error(configuration);
-        }
-        virial_error_sum += shard.mse_virial(true) * shard.sum_virial_Nc * 6;
 
         CHECK(cudaSetDevice(device_id));
         Gradients& gradients = potential->getGradients(device_id);
@@ -581,13 +570,24 @@ void Fitness::compute(Parameters& para)
       }
 #endif
 
-      float mse_energy_train = static_cast<float>(energy_error_sum / batch.num_configurations);
-      float mse_force_train = static_cast<float>(force_error_sum / (batch.num_atoms * 3.0));
-      float mse_virial_train = batch.virial_components > 0
-                                 ? static_cast<float>(virial_error_sum / batch.virial_components)
-                                 : 0.0f;
+      // Reduce in the original batch order, independent of the load-balanced GPU shards.
+      float energy_sum = 0.0f;
+      float virial_sum = 0.0f;
+      double force_sum = 0.0;
+      for (const auto& configuration : batch.configuration_order) {
+        const Dataset& shard = batch.shards[configuration.device];
+        const int n = configuration.local;
+        const float weight = shard.weight_cpu[n];
+        energy_sum += weight * weight * shard.energy_error(n);
+        force_sum += static_cast<double>(weight) * weight * shard.force_error(n);
+        virial_sum += weight * weight * shard.virial_error(n);
+      }
+      const float mse_energy_train = energy_sum / Nc;
+      const float mse_virial_train =
+        batch.virial_components ? virial_sum / batch.virial_components : 0.0f;
 #ifdef GNEP_TEST_DIAGNOSTICS
       if (step == 0) {
+        const float mse_force_train = static_cast<float>(force_sum / (batch.num_atoms * 3.0));
         FILE* metrics = my_fopen("gnep_diagnostic_metrics.tsv", "w");
         fprintf(
           metrics,
@@ -611,9 +611,10 @@ void Fitness::compute(Parameters& para)
         fclose(metrics);
       }
 #endif
-      energy_squared_error += energy_error_sum;
-      force_squared_error += force_error_sum;
-      virial_squared_error += virial_error_sum;
+      // Keep the single-GPU rounding order when converting batch means back to epoch sums.
+      energy_squared_error += mse_energy_train * Nc;
+      force_squared_error += force_sum;
+      virial_squared_error += mse_virial_train * (batch.virial_components / 6) * 6;
       count += Nc;
       count_force += batch.num_atoms * 3;
       count_virial += batch.virial_components;
@@ -925,13 +926,19 @@ void Fitness::report_error(
       test_set[0].sum_virial_Nc * 6);
     Dataset& test = test_set[0];
     test.collect_errors(para, false);
+    float energy_sum = 0.0f;
     float force_sum = 0.0f;
+    float virial_sum = 0.0f;
     for (int n = 0; n < test.Nc; ++n) {
+      energy_sum += test.energy_error(n);
       force_sum += test.force_error(n);
+      virial_sum += test.virial_error(n);
     }
-    rmse_energy_test = sqrt(test.mse_energy(false));
+    rmse_energy_test = sqrt(energy_sum / test.Nc);
     rmse_force_test = sqrt(force_sum / (3 * test.N));
-    rmse_virial_test = sqrt(test.mse_virial(false));
+    if (test.sum_virial_Nc) {
+      rmse_virial_test = sqrt(virial_sum / (6 * test.sum_virial_Nc));
+    }
   }
 
   FILE* fid_gnep = my_fopen("nep.txt", "w");
