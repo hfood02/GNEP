@@ -13,6 +13,11 @@
     along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+/*----------------------------------------------------------------------------80
+Major contributors:
+  Hongfu Huang: Initial implementation.
+------------------------------------------------------------------------------*/
+
 #pragma once
 #include "gradients.cuh"
 #include "potential.cuh"
@@ -23,8 +28,28 @@
 class Parameters;
 class Dataset;
 
+// Recover the rounding error for each actual atomic update (TwoSum).
+// The correction is read only after all producers have finished.
+struct GNEPForceSum {
+  double sum;
+  double correction;
+
+  __device__ __forceinline__ void add(double value)
+  {
+    const double old = atomicAdd(&sum, value);
+    const double next = __dadd_rn(old, value);
+    const double part = next - old;
+    const double error = (old - (next - part)) + (value - part);
+    if (error != 0.0) {
+      atomicAdd(&correction, error);
+    }
+  }
+
+  __device__ double total() const { return sum + correction; }
+};
+
 struct GNEP_Data {
-  GPU_Vector<double> force_sum;
+  GPU_Vector<GNEPForceSum> force_sum;
   GPU_Vector<int> NN_radial;  // radial neighbor number
   GPU_Vector<int> NL_radial;  // radial neighbor list
   GPU_Vector<int> NN_angular; // angular neighbor number

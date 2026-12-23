@@ -400,13 +400,19 @@ static __global__ void apply_ann(
 }
 
 static __global__ void zero_force(
-  const int N, double* g_fx, double* g_fy, double* g_fz, float* g_vxx, float* g_vyy, float* g_vzz)
+  const int N,
+  GNEPForceSum* g_fx,
+  GNEPForceSum* g_fy,
+  GNEPForceSum* g_fz,
+  float* g_vxx,
+  float* g_vyy,
+  float* g_vzz)
 {
   int n1 = threadIdx.x + blockIdx.x * blockDim.x;
   if (n1 < N) {
-    g_fx[n1] = 0.0;
-    g_fy[n1] = 0.0;
-    g_fz[n1] = 0.0;
+    g_fx[n1] = {};
+    g_fy[n1] = {};
+    g_fz[n1] = {};
     g_vxx[n1] = 0.0f;
     g_vyy[n1] = 0.0f;
     g_vzz[n1] = 0.0f;
@@ -884,9 +890,9 @@ static __global__ void find_force_radial(
   const float* __restrict__ g_y12,
   const float* __restrict__ g_z12,
   const float* __restrict__ g_Fp,
-  double* g_fx,
-  double* g_fy,
-  double* g_fz,
+  GNEPForceSum* g_fx,
+  GNEPForceSum* g_fy,
+  GNEPForceSum* g_fz,
   float* g_virial)
 {
   int n1 = threadIdx.x + blockIdx.x * blockDim.x;
@@ -930,12 +936,12 @@ static __global__ void find_force_radial(
         f12[2] += fp_xyz * tmp_xyz[2];
       }
 
-      atomicAdd(&g_fx[n1], f12[0]);
-      atomicAdd(&g_fy[n1], f12[1]);
-      atomicAdd(&g_fz[n1], f12[2]);
-      atomicAdd(&g_fx[n2], -f12[0]);
-      atomicAdd(&g_fy[n2], -f12[1]);
-      atomicAdd(&g_fz[n2], -f12[2]);
+      g_fx[n1].add(f12[0]);
+      g_fy[n1].add(f12[1]);
+      g_fz[n1].add(f12[2]);
+      g_fx[n2].add(-f12[0]);
+      g_fy[n2].add(-f12[1]);
+      g_fz[n2].add(-f12[2]);
 
       s_virial_xx -= r12[0] * f12[0];
       s_virial_yy -= r12[1] * f12[1];
@@ -967,9 +973,9 @@ static __global__ void find_force_angular(
   const float* __restrict__ g_z12,
   const float* __restrict__ g_Fp,
   const float* __restrict__ g_sum_fxyz,
-  double* g_fx,
-  double* g_fy,
-  double* g_fz,
+  GNEPForceSum* g_fx,
+  GNEPForceSum* g_fy,
+  GNEPForceSum* g_fz,
   float* g_virial)
 {
   int n1 = threadIdx.x + blockIdx.x * blockDim.x;
@@ -1027,12 +1033,12 @@ static __global__ void find_force_angular(
           f12);
       } // end of loop over n_max_ang
 
-      atomicAdd(&g_fx[n1], f12[0]);
-      atomicAdd(&g_fy[n1], f12[1]);
-      atomicAdd(&g_fz[n1], f12[2]);
-      atomicAdd(&g_fx[n2], -f12[0]);
-      atomicAdd(&g_fy[n2], -f12[1]);
-      atomicAdd(&g_fz[n2], -f12[2]);
+      g_fx[n1].add(f12[0]);
+      g_fy[n1].add(f12[1]);
+      g_fz[n1].add(f12[2]);
+      g_fx[n2].add(-f12[0]);
+      g_fy[n2].add(-f12[1]);
+      g_fz[n2].add(-f12[2]);
 
       s_virial_xx -= r12[0] * f12[0];
       s_virial_yy -= r12[1] * f12[1];
@@ -1060,9 +1066,9 @@ static __global__ void find_force_ZBL(
   const float* __restrict__ g_x12,
   const float* __restrict__ g_y12,
   const float* __restrict__ g_z12,
-  double* g_fx,
-  double* g_fy,
-  double* g_fz,
+  GNEPForceSum* g_fx,
+  GNEPForceSum* g_fy,
+  GNEPForceSum* g_fz,
   float* g_virial,
   float* g_pe)
 {
@@ -1120,12 +1126,12 @@ static __global__ void find_force_ZBL(
       float f2 = fp * d12inv * 0.5f;
       float f12[3] = {r12[0] * f2, r12[1] * f2, r12[2] * f2};
 
-      atomicAdd(&g_fx[n1], f12[0]);
-      atomicAdd(&g_fy[n1], f12[1]);
-      atomicAdd(&g_fz[n1], f12[2]);
-      atomicAdd(&g_fx[n2], -f12[0]);
-      atomicAdd(&g_fy[n2], -f12[1]);
-      atomicAdd(&g_fz[n2], -f12[2]);
+      g_fx[n1].add(f12[0]);
+      g_fy[n1].add(f12[1]);
+      g_fz[n1].add(f12[2]);
+      g_fx[n2].add(-f12[0]);
+      g_fy[n2].add(-f12[1]);
+      g_fz[n2].add(-f12[2]);
       s_virial_xx -= r12[0] * f12[0];
       s_virial_yy -= r12[1] * f12[1];
       s_virial_zz -= r12[2] * f12[2];
@@ -1144,11 +1150,11 @@ static __global__ void find_force_ZBL(
   }
 }
 
-static __global__ void store_force(int n, const double* sums, float* force)
+static __global__ void store_force(int n, const GNEPForceSum* sums, float* force)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
-    force[i] = static_cast<float>(sums[i]);
+    force[i] = static_cast<float>(sums[i].total());
   }
 }
 
@@ -1278,9 +1284,9 @@ void GNEP::find_force(
     const ANN& ann = contexts[device_id]->ann;
     Dataset& shard = dataset[device_id];
     // Accumulate cancelling neighbor contributions in double precision before rounding once.
-    double* fx = data.force_sum.data();
-    double* fy = fx + shard.N;
-    double* fz = fy + shard.N;
+    GNEPForceSum* fx = data.force_sum.data();
+    GNEPForceSum* fy = fx + shard.N;
+    GNEPForceSum* fz = fy + shard.N;
     zero_force<<<grid_size, block_size>>>(
       shard.N,
       fx,
