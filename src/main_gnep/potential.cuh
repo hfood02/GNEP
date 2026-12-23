@@ -30,7 +30,7 @@ public:
     bool require_grad,
     std::vector<Dataset>& dataset,
     bool calculate_q_scaler,
-    bool calculate_neighbor,
+    bool calculate_error,
     int device_begin,
     int device_count,
     int global_num_configurations,

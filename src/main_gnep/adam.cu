@@ -297,15 +297,17 @@ void Adam::update(float lr, const std::vector<float>& gradients)
   step++;
 }
 
-void Adam::output_parameters()
+bool Adam::output_parameters(const std::vector<float>& snapshot)
 {
-  DeviceGuard guard(0);
-  gpu_parameters.copy_to_host(parameters.data());
   FILE* fid = fopen("gnep.restart", "w");
-  for (int i = 0; i < number_of_variables; ++i) {
-    fprintf(fid, "%15.7e\n", parameters[i]);
+  if (fid == nullptr) {
+    return false;
   }
-  fclose(fid);
+  for (float value : snapshot) {
+    fprintf(fid, "%15.7e\n", value);
+  }
+  const bool failed = ferror(fid);
+  return fclose(fid) == 0 && !failed;
 }
 
 float* Adam::get_parameters()

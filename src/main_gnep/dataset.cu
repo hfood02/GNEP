@@ -81,16 +81,11 @@ void Dataset::copy_structures(std::vector<Structure>& structures_input, int n1, 
   }
 }
 
-void Dataset::find_has_type(Parameters& para)
+void Dataset::find_virial_labels()
 {
-  has_type.resize((para.num_types + 1) * Nc, false);
   has_virial.resize(Nc, 0);
   sum_virial_Nc = 0;
   for (int n = 0; n < Nc; ++n) {
-    has_type[para.num_types * Nc + n] = true;
-    for (int na = 0; na < structures[n].num_atom; ++na) {
-      has_type[structures[n].type[na] * Nc + n] = true;
-    }
     has_virial[n] = structures[n].has_virial;
     if (has_virial[n]) {
       sum_virial_Nc++;
@@ -107,7 +102,6 @@ void Dataset::find_Na()
 
   N = 0;
   max_Na = 0;
-  int num_virial_configurations = 0;
   for (int nc = 0; nc < Nc; ++nc) {
     Na_cpu[nc] = structures[nc].num_atom;
     Na_sum_cpu[nc] = 0;
@@ -118,16 +112,11 @@ void Dataset::find_Na()
     if (structures[nc].num_atom > max_Na) {
       max_Na = structures[nc].num_atom;
     }
-    num_virial_configurations += structures[nc].has_virial;
   }
 
   for (int nc = 1; nc < Nc; ++nc) {
     Na_sum_cpu[nc] = Na_sum_cpu[nc - 1] + Na_cpu[nc - 1];
   }
-
-  printf("Total number of atoms = %d.\n", N);
-  printf("Number of atoms in the largest configuration = %d.\n", max_Na);
-  printf("Number of configurations having virial = %d.\n", num_virial_configurations);
 
   Na.resize(Nc);
   Na_sum.resize(Nc);
@@ -334,32 +323,41 @@ void Dataset::find_neighbor(Parameters& para)
   NN_radial_gpu.copy_to_host(NN_radial_cpu.data());
   NN_angular_gpu.copy_to_host(NN_angular_cpu.data());
 
-  int min_NN_radial = 10000;
+  min_NN_radial_ = 10000;
   max_NN_radial = -1;
   for (int n = 0; n < N; ++n) {
-    if (NN_radial_cpu[n] < min_NN_radial) {
-      min_NN_radial = NN_radial_cpu[n];
+    if (NN_radial_cpu[n] < min_NN_radial_) {
+      min_NN_radial_ = NN_radial_cpu[n];
     }
     if (NN_radial_cpu[n] > max_NN_radial) {
       max_NN_radial = NN_radial_cpu[n];
     }
   }
-  int min_NN_angular = 10000;
+  min_NN_angular_ = 10000;
   max_NN_angular = -1;
   for (int n = 0; n < N; ++n) {
-    if (NN_angular_cpu[n] < min_NN_angular) {
-      min_NN_angular = NN_angular_cpu[n];
+    if (NN_angular_cpu[n] < min_NN_angular_) {
+      min_NN_angular_ = NN_angular_cpu[n];
     }
     if (NN_angular_cpu[n] > max_NN_angular) {
       max_NN_angular = NN_angular_cpu[n];
     }
   }
 
+  print_summary(para);
+}
+
+void Dataset::print_summary(const Parameters& para) const
+{
+  printf("Total number of atoms = %d.\n", N);
+  printf("Number of atoms in the largest configuration = %d.\n", max_Na);
+  printf("Number of configurations having virial = %d.\n", sum_virial_Nc);
+
   printf("Radial descriptor with a cutoff of %g A:\n", para.rc_radial_max);
-  printf("    Minimum number of neighbors for one atom = %d.\n", min_NN_radial);
+  printf("    Minimum number of neighbors for one atom = %d.\n", min_NN_radial_);
   printf("    Maximum number of neighbors for one atom = %d.\n", max_NN_radial);
   printf("Angular descriptor with a cutoff of %g A:\n", para.rc_angular_max);
-  printf("    Minimum number of neighbors for one atom = %d.\n", min_NN_angular);
+  printf("    Minimum number of neighbors for one atom = %d.\n", min_NN_angular_);
   printf("    Maximum number of neighbors for one atom = %d.\n", max_NN_angular);
 }
 
@@ -374,12 +372,9 @@ void Dataset::construct(
   this->device_id = device_id;
   CHECK(cudaSetDevice(device_id));
   copy_structures(structures_input, n1, n2);
-  find_has_type(para);
-
-  error_cpu_e.resize(Nc);
-  error_cpu_v.resize(Nc);
-  error_cpu_f.resize(Nc);
-  error_gpu.resize(Nc);
+  find_virial_labels();
+  error_cpu.resize(3 * Nc);
+  error_gpu.resize(3 * Nc);
   diff_gpu_v.resize(Nc * 6);
   diff_gpu_e.resize(Nc);
   find_Na();
@@ -456,7 +451,7 @@ static __global__ void gpu_sum_force_error(
   }
 }
 
-std::vector<float> Dataset::get_mse_force(Parameters& para, const bool use_weight, int device_id)
+void Dataset::collect_errors(const Parameters& para, bool use_weight)
 {
   CHECK(cudaSetDevice(device_id));
   const int block_size = 256;
@@ -473,76 +468,29 @@ std::vector<float> Dataset::get_mse_force(Parameters& para, const bool use_weigh
     force_ref_gpu.data(),
     force_ref_gpu.data() + N,
     force_ref_gpu.data() + N * 2,
-    error_gpu.data());
-  int mem = sizeof(float) * Nc;
-  CHECK(cudaMemcpy(error_cpu_f.data(), error_gpu.data(), mem, cudaMemcpyDeviceToHost));
-
-  std::vector<float> mse_array(para.num_types + 1, 0.0f);
-  std::vector<int> count_array(para.num_types + 1, 0);
-  for (int n = 0; n < Nc; ++n) {
-    float mse_temp = use_weight ? weight_cpu[n] * weight_cpu[n] * error_cpu_f[n] : error_cpu_f[n];
-    for (int t = 0; t < para.num_types + 1; ++t) {
-      if (has_type[t * Nc + n]) {
-        mse_array[t] += mse_temp;
-        count_array[t] += Na_cpu[n];
-      }
-    }
-  }
-
-  for (int t = 0; t <= para.num_types; ++t) {
-    if (count_array[t] > 0) {
-      mse_array[t] = mse_array[t] / (count_array[t] * 3);
-    }
-  }
-  return mse_array;
+    error_gpu.data() + 2 * Nc);
+  GPU_CHECK_KERNEL
+  error_gpu.copy_to_host(error_cpu.data());
 }
 
-std::vector<float> Dataset::get_mse_energy(Parameters& para, const bool use_weight, int device_id)
+float Dataset::mse_energy(bool use_weight) const
 {
-  CHECK(cudaSetDevice(device_id));
-
-  std::vector<float> mse_array(para.num_types + 1, 0.0f);
-  std::vector<int> count_array(para.num_types + 1, 0);
+  float sum = 0.0f;
   for (int n = 0; n < Nc; ++n) {
-    float mse_temp = use_weight ? weight_cpu[n] * weight_cpu[n] * error_cpu_e[n] : error_cpu_e[n];
-    for (int t = 0; t < para.num_types + 1; ++t) {
-      if (has_type[t * Nc + n]) {
-        mse_array[t] += mse_temp;
-        ++count_array[t];
-      }
-    }
+    float error = error_cpu[n];
+    sum += use_weight ? weight_cpu[n] * weight_cpu[n] * error : error;
   }
-  for (int t = 0; t <= para.num_types; ++t) {
-    if (count_array[t] > 0) {
-      mse_array[t] = mse_array[t] / count_array[t];
-    }
-  }
-  return mse_array;
+  return sum / Nc;
 }
 
-std::vector<float> Dataset::get_mse_virial(Parameters& para, const bool use_weight, int device_id)
+float Dataset::mse_virial(bool use_weight) const
 {
-  CHECK(cudaSetDevice(device_id));
-
-  std::vector<float> mse_array(para.num_types + 1, 0.0f);
-  std::vector<int> count_array(para.num_types + 1, 0);
-
+  float sum = 0.0f;
   for (int n = 0; n < Nc; ++n) {
-    if (structures[n].has_virial) {
-      float mse_temp = use_weight ? weight_cpu[n] * weight_cpu[n] * error_cpu_v[n] : error_cpu_v[n];
-      for (int t = 0; t < para.num_types + 1; ++t) {
-        if (has_type[t * Nc + n]) {
-          mse_array[t] += mse_temp;
-          count_array[t] += 6;
-        }
-      }
+    if (has_virial[n]) {
+      float error = error_cpu[Nc + n];
+      sum += use_weight ? weight_cpu[n] * weight_cpu[n] * error : error;
     }
   }
-
-  for (int t = 0; t <= para.num_types; ++t) {
-    if (count_array[t] > 0) {
-      mse_array[t] = mse_array[t] / count_array[t];
-    }
-  }
-  return mse_array;
+  return sum_virial_Nc ? sum / (6 * sum_virial_Nc) : 0.0f;
 }

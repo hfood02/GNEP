@@ -32,7 +32,7 @@ public:
   // void zero_gradients();
   void update(float lr, const std::vector<float>& gradients); // Update moments and parameters
   float* get_parameters();                                    // get current parameters pointer
-  void output_parameters();                                   // Output parameters
+  static bool output_parameters(const std::vector<float>& snapshot);
   void initialize_parameters(
     Parameters& para, const std::vector<Structure>& structures); // Initialize optimizer parameters
 #ifdef GNEP_TEST_DIAGNOSTICS

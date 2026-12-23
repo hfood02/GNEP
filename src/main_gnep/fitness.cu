@@ -35,6 +35,7 @@ Major contributors:
 #include <random>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef GNEP_TEST_DIAGNOSTICS
@@ -137,10 +138,10 @@ Fitness::Fitness(Parameters& para, Adam* adam) : optimizer(adam)
     batch.num_configurations = batch_size;
     batch.shards = std::vector<Dataset>(active_devices);
     batch.configuration_indices.resize(active_devices);
-    batch.output_structures.insert(
-      batch.output_structures.end(),
-      structures_train.begin() + batch_begin,
-      structures_train.begin() + count);
+    if (active_devices > 1) {
+      batch.output_structures.assign(
+        structures_train.begin() + batch_begin, structures_train.begin() + count);
+    }
 
     std::vector<int> ranked_indices(batch_size);
     for (int i = 0; i < batch_size; ++i) {
@@ -298,7 +299,9 @@ Fitness::Fitness(Parameters& para, Adam* adam) : optimizer(adam)
 Fitness::~Fitness()
 {
   if (fid_loss_out != NULL) {
-    fclose(fid_loss_out);
+    if (fclose(fid_loss_out) != 0) {
+      PRINT_INPUT_ERROR("Failed to close loss.out.");
+    }
   }
 }
 
@@ -403,6 +406,45 @@ static void read_gnep_model(Parameters& para, std::vector<float>& parameters)
   para.q_scaler_cpu = model.q_scaler;
 }
 
+void Fitness::evaluate_batch(
+  Parameters& para, float* parameters, GNEPTrainingBatch& batch, bool train)
+{
+  auto evaluate = [&](int device_id) {
+    potential->find_force(
+      para,
+      parameters,
+      train,
+      batch.shards,
+#ifdef USE_FIXED_SCALER
+      false,
+#else
+      !train,
+#endif
+      true,
+      device_id,
+      1,
+      batch.num_configurations,
+      batch.num_atoms,
+      batch.virial_components);
+  };
+  std::vector<std::thread> workers;
+  for (int device_id = 1; device_id < static_cast<int>(batch.shards.size()); ++device_id) {
+    workers.emplace_back(evaluate, device_id);
+  }
+  evaluate(0);
+  for (auto& worker : workers) {
+    worker.join();
+  }
+}
+
+static void check_output(const char* filename)
+{
+  if (filename) {
+    const std::string message = std::string("Failed to write ") + filename + ".";
+    PRINT_INPUT_ERROR(message.c_str());
+  }
+}
+
 void Fitness::compute(Parameters& para)
 {
   print_line_1();
@@ -437,30 +479,7 @@ void Fitness::compute(Parameters& para)
 #endif
     for (int n = 0; n < num_batches; ++n) {
       GNEPTrainingBatch& batch = train_set[n];
-      std::vector<std::thread> workers;
-      for (int device_id = 0; device_id < static_cast<int>(batch.shards.size()); ++device_id) {
-        workers.emplace_back([&, device_id]() {
-          potential->find_force(
-            para,
-            parameters,
-            false,
-            batch.shards,
-#ifdef USE_FIXED_SCALER
-            false,
-#else
-            true,
-#endif
-            true,
-            device_id,
-            1,
-            batch.num_configurations,
-            batch.num_atoms,
-            batch.virial_components);
-        });
-      }
-      for (std::thread& worker : workers) {
-        worker.join();
-      }
+      evaluate_batch(para, parameters, batch, false);
     }
     para.reduce_and_broadcast_scaler();
 #ifdef GNEP_TEST_DIAGNOSTICS
@@ -474,7 +493,7 @@ void Fitness::compute(Parameters& para)
     int count_virial = 0;
     int epoch = 0;
     std::chrono::steady_clock::time_point time_begin;
-    static float track_total_time = 0.0f;
+    float track_total_time = 0.0f;
     std::mt19937 shuffle_rng;
     if (para.is_seed_set) {
       shuffle_rng.seed(static_cast<unsigned int>(para.seed));
@@ -482,6 +501,17 @@ void Fitness::compute(Parameters& para)
       std::random_device rd;
       shuffle_rng.seed(rd());
     }
+    std::vector<double> reduced_gradient(number_of_variables);
+    std::vector<double> local_gradient(number_of_variables);
+    std::vector<float> global_gradient(number_of_variables);
+    std::thread writer;
+    const char* failed_output = nullptr;
+    auto finish_output = [&]() {
+      if (writer.joinable()) {
+        writer.join();
+      }
+      check_output(failed_output);
+    };
     for (int step = 0; step < maximum_steps; ++step) {
       int batch_id = step % num_batches;
       if (batch_id == 0) {
@@ -503,45 +533,24 @@ void Fitness::compute(Parameters& para)
         update_learning_rate_cos(lr, step, num_batches, para.lr_shoulder);
       }
       const auto step_begin = std::chrono::steady_clock::now();
-      std::vector<std::thread> workers;
-      for (int device_id = 0; device_id < static_cast<int>(batch.shards.size()); ++device_id) {
-        workers.emplace_back([&, device_id]() {
-          potential->find_force(
-            para,
-            parameters,
-            true,
-            batch.shards,
-            false,
-            true,
-            device_id,
-            1,
-            batch.num_configurations,
-            batch.num_atoms,
-            batch.virial_components);
-        });
-      }
-      for (std::thread& worker : workers) {
-        worker.join();
-      }
+      evaluate_batch(para, parameters, batch, true);
 
       double energy_error_sum = 0.0;
       double force_error_sum = 0.0;
       double virial_error_sum = 0.0;
-      std::vector<double> reduced_gradient(number_of_variables, 0.0);
+      std::fill(reduced_gradient.begin(), reduced_gradient.end(), 0.0);
       for (int device_id = 0; device_id < static_cast<int>(batch.shards.size()); ++device_id) {
         Dataset& shard = batch.shards[device_id];
-        const auto mse_energy_array = shard.get_mse_energy(para, true, device_id);
-        shard.get_mse_force(para, true, device_id);
-        const auto mse_virial_array = shard.get_mse_virial(para, true, device_id);
-        energy_error_sum += mse_energy_array.back() * shard.Nc;
+        shard.collect_errors(para, true);
+        energy_error_sum += shard.mse_energy(true) * shard.Nc;
         // Rebuild the global force numerator from complete configuration
         // shards. Division by 3*N_global happens only after all shards have
         // contributed.
         for (int configuration = 0; configuration < shard.Nc; ++configuration) {
           const double weight = shard.weight_cpu[configuration];
-          force_error_sum += weight * weight * shard.error_cpu_f[configuration];
+          force_error_sum += weight * weight * shard.force_error(configuration);
         }
-        virial_error_sum += mse_virial_array.back() * shard.sum_virial_Nc * 6;
+        virial_error_sum += shard.mse_virial(true) * shard.sum_virial_Nc * 6;
 
         CHECK(cudaSetDevice(device_id));
         Gradients& gradients = potential->getGradients(device_id);
@@ -551,7 +560,6 @@ void Fitness::compute(Parameters& para)
         reduce_configuration_gradients<<<reduction_grid_size, reduction_block_size>>>(
           shard.Nc, number_of_variables, gradients.grad_sum.data(), gradients.local_sum.data());
         GPU_CHECK_KERNEL
-        std::vector<double> local_gradient(number_of_variables, 0.0);
         gradients.local_sum.copy_to_host(local_gradient.data());
 #ifdef GNEP_TEST_DIAGNOSTICS
         if (step == 0) {
@@ -564,7 +572,6 @@ void Fitness::compute(Parameters& para)
           reduced_gradient[variable] += local_gradient[variable];
         }
       }
-      std::vector<float> global_gradient(number_of_variables);
       for (int variable = 0; variable < number_of_variables; ++variable) {
         global_gradient[variable] = static_cast<float>(reduced_gradient[variable]);
       }
@@ -638,6 +645,11 @@ void Fitness::compute(Parameters& para)
         float time_used =
           std::chrono::duration<float>(std::chrono::steady_clock::now() - time_begin).count();
         track_total_time += time_used;
+        ++epoch;
+        const bool report = epoch % para.output_interval == 0 || epoch == maximum_epochs;
+        if (!report && epoch % 100 != 0) {
+          continue;
+        }
         float rmse_energy_train = sqrt(energy_squared_error / count);
         float rmse_force_train = sqrt(force_squared_error / count_force);
         float rmse_virial_train =
@@ -645,6 +657,12 @@ void Fitness::compute(Parameters& para)
         float total_loss_train = para.lambda_e * rmse_energy_train +
                                  para.lambda_f * rmse_force_train +
                                  para.lambda_v * rmse_virial_train;
+        // Complete the previous checkpoint before publishing or reusing any host predictions.
+        finish_output();
+        if (!report) {
+          write_snapshot(para, epoch, parameters);
+          continue;
+        }
         report_error(
           para,
           track_total_time,
@@ -655,16 +673,42 @@ void Fitness::compute(Parameters& para)
           rmse_virial_train,
           lr,
           parameters);
-        optimizer->output_parameters();
-        epoch++;
+        const bool training = epoch % (10LL * para.output_interval) == 0 ||
+                              (para.output_interval > 1 && epoch == maximum_epochs);
+        if (training) {
+          predict(para, parameters);
+        }
+        // Only the host prediction arrays and this parameter snapshot belong to the writer.
+        auto save = [this,
+                     &failed_output,
+                     training,
+                     snapshot = std::vector<float>(parameters, parameters + number_of_variables)] {
+          if (has_test_set) {
+            failed_output = write_predictions(false);
+          }
+          if (!failed_output && training) {
+            failed_output = write_predictions(true);
+          }
+          if (!failed_output && !Adam::output_parameters(snapshot)) {
+            failed_output = "gnep.restart";
+          }
+        };
+        if (has_test_set || training) {
+          writer = std::thread(std::move(save));
+        } else {
+          save();
+          check_output(failed_output);
+        }
       }
     } // end of step loop
+    finish_output();
   } else {
     std::vector<float> parameters(number_of_variables);
     read_gnep_model(para, parameters);
     CHECK(cudaSetDevice(0));
     para.q_scaler_gpu(0).copy_from_host(para.q_scaler_cpu.data());
     predict(para, parameters.data());
+    check_output(write_predictions(true));
   }
 }
 
@@ -813,8 +857,6 @@ void Fitness::write_gnep_txt(FILE* fid_gnep, Parameters& para, float* parameters
   fprintf(fid_gnep, "0\n"); // Shared output bias.
   visit_descriptor_indices(para, [&](int i) { fprintf(fid_gnep, "%.9g\n", parameters[i]); });
 
-  CHECK(cudaSetDevice(0));
-  para.q_scaler_gpu(0).copy_to_host(para.q_scaler_cpu.data());
   fprintf(fid_gnep, "@ q_scaler %d\n", para.dim);
   for (float scale : para.q_scaler_cpu) {
     fprintf(fid_gnep, "%.9g\n", scale);
@@ -827,7 +869,30 @@ void Fitness::write_gnep_txt(FILE* fid_gnep, Parameters& para, float* parameters
     }
   }
   if (fflush(fid_gnep) != 0 || ferror(fid_gnep)) {
-    PRINT_INPUT_ERROR("Failed to write GNEP model.");
+    PRINT_INPUT_ERROR("Failed to write GNEP model (nep.txt or snapshot).");
+  }
+}
+
+static void copy_predictions(Dataset& dataset)
+{
+  dataset.energy.copy_to_host(dataset.energy_cpu.data());
+  dataset.virial.copy_to_host(dataset.virial_cpu.data());
+  dataset.force.copy_to_host(dataset.force_cpu.data());
+}
+
+void Fitness::write_snapshot(Parameters& para, int epoch, float* parameters)
+{
+  time_t rawtime;
+  time(&rawtime);
+  struct tm* timeinfo = localtime(&rawtime);
+  char buffer[200];
+  strftime(buffer, sizeof(buffer), "nep_y%Y_m%m_d%d_h%H_m%M_s%S_epoch", timeinfo);
+  std::string filename(buffer + std::to_string(epoch) + ".txt");
+
+  FILE* fid_gnep = my_fopen(filename.c_str(), "w");
+  write_gnep_txt(fid_gnep, para, parameters);
+  if (fclose(fid_gnep) != 0) {
+    PRINT_INPUT_ERROR("Failed to close GNEP model.");
   }
 }
 
@@ -858,34 +923,30 @@ void Fitness::report_error(
       test_set[0].Nc,
       test_set[0].N,
       test_set[0].sum_virial_Nc * 6);
-    auto mse_energy_test_array = test_set[0].get_mse_energy(para, false, 0);
-    auto mse_force_test_array = test_set[0].get_mse_force(para, false, 0);
-    auto mse_virial_test_array = test_set[0].get_mse_virial(para, false, 0);
-    rmse_energy_test = sqrt(mse_energy_test_array.back());
-    rmse_force_test = sqrt(mse_force_test_array.back());
-    rmse_virial_test = sqrt(mse_virial_test_array.back());
+    Dataset& test = test_set[0];
+    test.collect_errors(para, false);
+    float force_sum = 0.0f;
+    for (int n = 0; n < test.Nc; ++n) {
+      force_sum += test.force_error(n);
+    }
+    rmse_energy_test = sqrt(test.mse_energy(false));
+    rmse_force_test = sqrt(force_sum / (3 * test.N));
+    rmse_virial_test = sqrt(test.mse_virial(false));
   }
 
   FILE* fid_gnep = my_fopen("nep.txt", "w");
   write_gnep_txt(fid_gnep, para, parameters);
-  fclose(fid_gnep);
+  if (fclose(fid_gnep) != 0) {
+    PRINT_INPUT_ERROR("Failed to close GNEP model.");
+  }
 
-  if (0 == (epoch + 1) % 100) {
-    time_t rawtime;
-    time(&rawtime);
-    struct tm* timeinfo = localtime(&rawtime);
-    char buffer[200];
-    strftime(buffer, sizeof(buffer), "nep_y%Y_m%m_d%d_h%H_m%M_s%S_epoch", timeinfo);
-    std::string filename(buffer + std::to_string(epoch + 1) + ".txt");
-
-    FILE* fid_gnep = my_fopen(filename.c_str(), "w");
-    write_gnep_txt(fid_gnep, para, parameters);
-    fclose(fid_gnep);
+  if (epoch % 100 == 0) {
+    write_snapshot(para, epoch, parameters);
   }
 
   printf(
     "%-8d%-13.5f%-13.5f%-13.5f%-13.5f%-13.5f%-13.5f%-13.5f%-15.7f%-13.5f\n",
-    epoch + 1,
+    epoch,
     loss_total,
     rmse_energy_train,
     rmse_force_train,
@@ -898,7 +959,7 @@ void Fitness::report_error(
   fprintf(
     fid_loss_out,
     "%-8d%-13.5f%-13.5f%-13.5f%-13.5f%-13.5f%-13.5f%-13.5f%-15.7f%-13.5f\n",
-    epoch + 1,
+    epoch,
     loss_total,
     rmse_energy_train,
     rmse_force_train,
@@ -908,52 +969,88 @@ void Fitness::report_error(
     rmse_virial_test,
     lr,
     time_used);
-  fflush(stdout);
-  fflush(fid_loss_out);
-
-  if (has_test_set) {
-    FILE* fid_force = my_fopen("force_test.out", "w");
-    FILE* fid_energy = my_fopen("energy_test.out", "w");
-    FILE* fid_virial = my_fopen("virial_test.out", "w");
-    FILE* fid_stress = my_fopen("stress_test.out", "w");
-    update_energy_force_virial(fid_energy, fid_force, fid_virial, fid_stress, test_set[0]);
-    fclose(fid_energy);
-    fclose(fid_force);
-    fclose(fid_virial);
-    fclose(fid_stress);
+  if (fflush(stdout) != 0 || ferror(stdout)) {
+    PRINT_INPUT_ERROR("Failed to write GNEP progress.");
   }
-
-  if (0 == (epoch + 1) % 10) {
-    predict(para, parameters);
+  if (fflush(fid_loss_out) != 0 || ferror(fid_loss_out)) {
+    PRINT_INPUT_ERROR("Failed to write loss.out.");
+  }
+  if (has_test_set) {
+    copy_predictions(test_set[0]);
   }
 }
 
-void Fitness::update_energy_force_virial(
+// Only the training thread may terminate the process while CUDA work is in flight.
+const char* Fitness::write_predictions(bool training)
+{
+  const char* names[] = {
+    training ? "force_train.out" : "force_test.out",
+    training ? "energy_train.out" : "energy_test.out",
+    training ? "virial_train.out" : "virial_test.out",
+    training ? "stress_train.out" : "stress_test.out"};
+  FILE* files[4] = {};
+  const char* failed = nullptr;
+  for (int i = 0; i < 4; ++i) {
+    files[i] = fopen(names[i], "w");
+    if (!files[i]) {
+      failed = names[i];
+      break;
+    }
+  }
+  if (!failed && setvbuf(files[0], force_buffer_.data(), _IOFBF, force_buffer_.size()) != 0) {
+    failed = names[0];
+  }
+  for (int i = 0; !failed && i < (training ? num_batches : 1); ++i) {
+    Dataset& dataset = training ? train_set[i].prediction_set()[0] : test_set[0];
+    if (!update_energy_force_virial(files[1], files[0], files[2], files[3], dataset)) {
+      failed = names[0];
+    }
+  }
+  for (int i : {1, 0, 2, 3}) {
+    if (files[i]) {
+      const bool error = ferror(files[i]);
+      if ((fclose(files[i]) != 0 || error) && !failed) {
+        failed = names[i];
+      }
+    }
+  }
+  return failed;
+}
+
+bool Fitness::update_energy_force_virial(
   FILE* fid_energy, FILE* fid_force, FILE* fid_virial, FILE* fid_stress, Dataset& dataset)
 {
-  dataset.energy.copy_to_host(dataset.energy_cpu.data());
-  dataset.virial.copy_to_host(dataset.virial_cpu.data());
-  dataset.force.copy_to_host(dataset.force_cpu.data());
-
-  for (int nc = 0; nc < dataset.Nc; ++nc) {
-    int offset = dataset.Na_sum_cpu[nc];
-    for (int m = 0; m < dataset.structures[nc].num_atom; ++m) {
-      int n = offset + m;
-      fprintf(
-        fid_force,
-        "%g %g %g %g %g %g\n",
-        dataset.force_cpu[n],
-        dataset.force_cpu[n + dataset.N],
-        dataset.force_cpu[n + dataset.N * 2],
+  // Reference forces and their order are fixed for the lifetime of the dataset.
+  auto& text = dataset.force_reference_text;
+  if (text.empty()) {
+    text.resize(dataset.N);
+    for (int n = 0; n < dataset.N; ++n) {
+      const int length = snprintf(
+        text[n].data(),
+        text[n].size(),
+        "%g %g %g\n",
         dataset.force_ref_cpu[n],
         dataset.force_ref_cpu[n + dataset.N],
         dataset.force_ref_cpu[n + dataset.N * 2]);
+      if (length < 0 || static_cast<size_t>(length) >= text[n].size()) {
+        return false;
+      }
     }
+  }
+  for (int n = 0; n < dataset.N; ++n) {
+    fprintf(
+      fid_force,
+      "%g %g %g %s",
+      dataset.force_cpu[n],
+      dataset.force_cpu[n + dataset.N],
+      dataset.force_cpu[n + dataset.N * 2],
+      text[n].data());
   }
 
   output(false, 1, fid_energy, dataset.energy_cpu.data(), dataset.energy_ref_cpu.data(), dataset);
   output(false, 6, fid_virial, dataset.virial_cpu.data(), dataset.virial_ref_cpu.data(), dataset);
   output(true, 6, fid_stress, dataset.virial_cpu.data(), dataset.virial_ref_cpu.data(), dataset);
+  return true;
 }
 
 void Fitness::update_dipole(FILE* fid_dipole, Dataset& dataset)
@@ -976,31 +1073,28 @@ void Fitness::update_polarizability(FILE* fid_polarizability, Dataset& dataset)
 
 void Fitness::predict(Parameters& para, float* parameters)
 {
-  FILE* fid_force = my_fopen("force_train.out", "w");
-  FILE* fid_energy = my_fopen("energy_train.out", "w");
-  FILE* fid_virial = my_fopen("virial_train.out", "w");
-  FILE* fid_stress = my_fopen("stress_train.out", "w");
-  for (int batch_id = 0; batch_id < num_batches; ++batch_id) {
-    GNEPTrainingBatch& batch = train_set[batch_id];
-    std::vector<Dataset> output_dataset(1);
-    output_dataset[0].construct(
-      para, batch.output_structures, false, 0, batch.output_structures.size(), 0);
+  for (auto& batch : train_set) {
+    // A single shard already has input order. Merge balanced shards once on device 0.
+    if (!batch.output_structures.empty()) {
+      batch.merged = std::vector<Dataset>(1);
+      batch.merged[0].construct(
+        para, batch.output_structures, false, 0, batch.num_configurations, 0);
+      batch.output_structures.clear();
+    } else {
+      batch.prediction_set()[0].print_summary(para);
+    }
     potential->find_force(
       para,
       parameters,
       false,
-      output_dataset,
+      batch.prediction_set(),
       false,
-      true,
+      false,
       0,
       1,
       batch.num_configurations,
       batch.num_atoms,
       batch.virial_components);
-    update_energy_force_virial(fid_energy, fid_force, fid_virial, fid_stress, output_dataset[0]);
+    copy_predictions(batch.prediction_set()[0]);
   }
-  fclose(fid_energy);
-  fclose(fid_force);
-  fclose(fid_virial);
-  fclose(fid_stress);
 }

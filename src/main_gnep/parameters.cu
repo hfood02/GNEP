@@ -415,6 +415,9 @@ void Parameters::report_inputs()
     printf("    (default) parameter seed = %d; batch shuffle is non-deterministic.\n", seed);
   }
 
+  if (output_interval != 1) {
+    printf("    (input)   output_interval = %d.\n", output_interval);
+  }
   if (is_lr_schedule_set) {
     printf("    (input)   lr_schedule = %s.\n", lr_shoulder ? "shoulder" : "cosine");
   }
@@ -463,6 +466,8 @@ void Parameters::parse_one_keyword(std::vector<std::string>& tokens)
     parse_batch(param, num_param);
   } else if (strcmp(param[0], "epoch") == 0) {
     parse_epoch(param, num_param);
+  } else if (strcmp(param[0], "output_interval") == 0) {
+    parse_output_interval(param, num_param);
   } else if (strcmp(param[0], "weight_decay") == 0) {
     parse_weight_decay(param, num_param);
   } else if (strcmp(param[0], "start_lr") == 0) {
@@ -928,6 +933,13 @@ void Parameters::parse_batch(const char** param, int num_param)
     if (use_full_batch != 0 && use_full_batch != 1) {
       PRINT_INPUT_ERROR("use_full_batch should = 0 or 1.");
     }
+  }
+}
+
+void Parameters::parse_output_interval(const char** param, int num_param)
+{
+  if (num_param != 2 || !is_valid_int(param[1], &output_interval) || output_interval <= 0) {
+    PRINT_INPUT_ERROR("output_interval requires one positive integer.");
   }
 }
 

@@ -1149,7 +1149,7 @@ void GNEP::find_force(
   bool require_grad,
   std::vector<Dataset>& dataset,
   bool calculate_q_scaler,
-  bool calculate_neighbor,
+  bool calculate_error,
   int device_begin,
   int device_count,
   int global_num_configurations,
@@ -1171,31 +1171,29 @@ void GNEP::find_force(
     const int block_size = 32;
     const int grid_size = (dataset[device_id].N - 1) / block_size + 1;
 
-    if (calculate_neighbor) {
-      gpu_find_neighbor_list<<<dataset[device_id].Nc, 256>>>(
-        paramb,
-        dataset[device_id].N,
-        dataset[device_id].Na.data(),
-        dataset[device_id].Na_sum.data(),
-        dataset[device_id].type.data(),
-        dataset[device_id].box.data(),
-        dataset[device_id].box_original.data(),
-        dataset[device_id].num_cell.data(),
-        dataset[device_id].r.data(),
-        dataset[device_id].r.data() + dataset[device_id].N,
-        dataset[device_id].r.data() + dataset[device_id].N * 2,
-        contexts[device_id]->data.NN_radial.data(),
-        contexts[device_id]->data.NL_radial.data(),
-        contexts[device_id]->data.NN_angular.data(),
-        contexts[device_id]->data.NL_angular.data(),
-        contexts[device_id]->data.x12_radial.data(),
-        contexts[device_id]->data.y12_radial.data(),
-        contexts[device_id]->data.z12_radial.data(),
-        contexts[device_id]->data.x12_angular.data(),
-        contexts[device_id]->data.y12_angular.data(),
-        contexts[device_id]->data.z12_angular.data());
-      GPU_CHECK_KERNEL
-    }
+    gpu_find_neighbor_list<<<dataset[device_id].Nc, 256>>>(
+      paramb,
+      dataset[device_id].N,
+      dataset[device_id].Na.data(),
+      dataset[device_id].Na_sum.data(),
+      dataset[device_id].type.data(),
+      dataset[device_id].box.data(),
+      dataset[device_id].box_original.data(),
+      dataset[device_id].num_cell.data(),
+      dataset[device_id].r.data(),
+      dataset[device_id].r.data() + dataset[device_id].N,
+      dataset[device_id].r.data() + dataset[device_id].N * 2,
+      contexts[device_id]->data.NN_radial.data(),
+      contexts[device_id]->data.NL_radial.data(),
+      contexts[device_id]->data.NN_angular.data(),
+      contexts[device_id]->data.NL_angular.data(),
+      contexts[device_id]->data.x12_radial.data(),
+      contexts[device_id]->data.y12_radial.data(),
+      contexts[device_id]->data.z12_radial.data(),
+      contexts[device_id]->data.x12_angular.data(),
+      contexts[device_id]->data.y12_angular.data(),
+      contexts[device_id]->data.z12_angular.data());
+    GPU_CHECK_KERNEL
 
     find_descriptors_radial<<<grid_size, block_size>>>(
       dataset[device_id].N,
@@ -1345,6 +1343,9 @@ void GNEP::find_force(
       GPU_CHECK_KERNEL
     }
 
+    if (!calculate_error) {
+      continue;
+    }
     gpu_sum_pe_error<<<dataset[device_id].Nc, 256, sizeof(float) * 256>>>(
       dataset[device_id].Na.data(),
       dataset[device_id].Na_sum.data(),
@@ -1352,12 +1353,7 @@ void GNEP::find_force(
       dataset[device_id].energy_ref_gpu.data(),
       dataset[device_id].diff_gpu_e.data(),
       dataset[device_id].error_gpu.data());
-    CHECK(cudaMemcpy(
-      dataset[device_id].error_cpu_e.data(),
-      dataset[device_id].error_gpu.data(),
-      dataset[device_id].Nc * sizeof(float),
-      cudaMemcpyDeviceToHost));
-
+    GPU_CHECK_KERNEL
     float shear_weight = require_grad ? para.lambda_shear * para.lambda_shear : 1.0f;
     gpu_sum_virial_error<<<dataset[device_id].Nc, 256, sizeof(float) * 256 * 6>>>(
       dataset[device_id].N,
@@ -1367,12 +1363,8 @@ void GNEP::find_force(
       dataset[device_id].virial.data(),
       dataset[device_id].virial_ref_gpu.data(),
       dataset[device_id].diff_gpu_v.data(),
-      dataset[device_id].error_gpu.data());
-    CHECK(cudaMemcpy(
-      dataset[device_id].error_cpu_v.data(),
-      dataset[device_id].error_gpu.data(),
-      dataset[device_id].Nc * sizeof(float),
-      cudaMemcpyDeviceToHost));
+      shard.error_gpu.data() + shard.Nc);
+    GPU_CHECK_KERNEL
     if (require_grad) {
       const BatchLoss loss = {
         shard.N,

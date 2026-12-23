@@ -16,6 +16,7 @@
 #pragma once
 #include "structure.cuh"
 #include "utilities/gpu_vector.cuh"
+#include <array>
 #include <vector>
 class Parameters;
 
@@ -26,14 +27,14 @@ public:
   ~Dataset();
 
   int device_id = -1;
-  int Nc;               // number of configurations
-  int N;                // total number of atoms (sum of Na[])
-  int max_Na;           // number of atoms in the largest configuration
-  int max_NN_radial;    // radial neighbor list size
-  int max_NN_angular;   // angular neighbor list size
-  float sum_energy_ref; // sum of reference energy for Nc
-  int sum_virial_Nc;    // sum of configurations with virial
-  bool all_type;        // whether include all types for structures
+  int Nc;                      // number of configurations
+  int N;                       // total number of atoms (sum of Na[])
+  int max_Na;                  // number of atoms in the largest configuration
+  int max_NN_radial;           // radial neighbor list size
+  int max_NN_angular;          // angular neighbor list size
+  float sum_energy_ref = 0.0f; // sum of reference energy for Nc
+  int sum_virial_Nc;           // sum of configurations with virial
+  bool all_type;               // whether include all types for structures
 
   GPU_Vector<int> Na;          // number of atoms in each configuration
   GPU_Vector<int> Na_sum;      // prefix sum of Na
@@ -53,7 +54,8 @@ public:
   GPU_Vector<float> force;       // calculated force in GPU
   std::vector<float> energy_cpu; // calculated energy in CPU
   std::vector<float> virial_cpu; // calculated virial in CPU
-  std::vector<float> force_cpu;  // calculated force in CPU
+  std::vector<std::array<char, 48>> force_reference_text;
+  std::vector<float> force_cpu; // calculated force in CPU
 
   GPU_Vector<float> energy_ref_gpu;       // reference energy in GPU
   GPU_Vector<float> virial_ref_gpu;       // reference virial in GPU
@@ -68,18 +70,16 @@ public:
 
   GPU_Vector<float> type_weight_gpu; // relative force weight for different atom types (GPU)
 
-  std::vector<float> error_cpu_e; // error in energy (squared)
-  std::vector<float> error_cpu_v; // error in virial (squared)
-  std::vector<float> error_cpu_f; // error in force (squared)
-  GPU_Vector<float> error_gpu;    // error in energy, virial, or force (squared)
-  GPU_Vector<float> diff_gpu_e;   // error in energy (before squared)
-  GPU_Vector<float> diff_gpu_v;   // error in virial (before squared)
-  std::vector<bool> has_type;
+  GPU_Vector<float> error_gpu; // Per-configuration energy, virial, then force errors.
+  std::vector<float> error_cpu;
+  GPU_Vector<float> diff_gpu_e; // error in energy (before squared)
+  GPU_Vector<float> diff_gpu_v; // error in virial (before squared)
   std::vector<int> has_virial;
   GPU_Vector<int> has_virial_gpu;
 
   std::vector<Structure> structures;
 
+  void print_summary(const Parameters& para) const;
   void construct(
     Parameters& para,
     std::vector<Structure>& structures,
@@ -87,13 +87,16 @@ public:
     int n1,
     int n2,
     int device_id);
-  std::vector<float> get_mse_force(Parameters& para, const bool use_weight, int device_id);
-  std::vector<float> get_mse_energy(Parameters& para, const bool use_weight, int device_id);
-  std::vector<float> get_mse_virial(Parameters& para, const bool use_weight, int device_id);
+  void collect_errors(const Parameters& para, bool use_weight);
+  float mse_energy(bool use_weight) const;
+  float mse_virial(bool use_weight) const;
+  float force_error(int n) const { return error_cpu[2 * Nc + n]; }
 
 private:
+  int min_NN_radial_;
+  int min_NN_angular_;
   void copy_structures(std::vector<Structure>& structures_input, int n1, int n2);
-  void find_has_type(Parameters& para);
+  void find_virial_labels();
   void find_Na();
   void initialize_gpu_data(Parameters& para);
   void find_neighbor(Parameters& para);

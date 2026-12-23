@@ -36,11 +36,12 @@ public:
   ~Parameters();
 
   // parameters to be read in
-  int batch_size;     // number of configurations in one batch
-  int use_full_batch; // 1 for effective full-batch even though batch_size is not full-batch
-  int num_types;      // number of atom types
-  int epoch;          // maximum number of epochs for training
-  int num_neurons1;   // number of nuerons in the 1st hidden layer (only one hidden layer)
+  int batch_size;          // number of configurations in one batch
+  int use_full_batch;      // 1 for effective full-batch even though batch_size is not full-batch
+  int num_types;           // number of atom types
+  int output_interval = 1; // number of epochs between training reports
+  int epoch;               // maximum number of epochs for training
+  int num_neurons1;        // number of nuerons in the 1st hidden layer (only one hidden layer)
   int basis_size_radial;
   int basis_size_angular;
   int n_max_radial;   // maximum order of the radial Chebyshev polynomials
@@ -162,6 +163,7 @@ private:
   void parse_lambda_shear(const char** param, int num_param);
   void parse_force_delta(const char** param, int num_param);
   void parse_batch(const char** param, int num_param);
+  void parse_output_interval(const char** param, int num_param);
   void parse_epoch(const char** param, int num_param);
   void parse_use_typewise_cutoff_zbl(const char** param, int num_param);
   void parse_energy_shift(const char** param, int num_param);
