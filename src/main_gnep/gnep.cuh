@@ -24,6 +24,7 @@ class Parameters;
 class Dataset;
 
 struct GNEP_Data {
+  GPU_Vector<double> force_sum;
   GPU_Vector<int> NN_radial;  // radial neighbor number
   GPU_Vector<int> NL_radial;  // radial neighbor list
   GPU_Vector<int> NN_angular; // angular neighbor number

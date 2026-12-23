@@ -273,6 +273,7 @@ GNEP::GNEP(Parameters& para, const std::vector<GNEPDeviceCapacity>& capacities)
     const int max_radial_pairs = std::max(1, capacities[device_id].max_radial_pairs);
     const int max_angular_pairs = std::max(1, capacities[device_id].max_angular_pairs);
     GNEP_Data& data = context->data;
+    data.force_sum.resize(static_cast<size_t>(max_atoms) * 3);
     data.NN_radial.resize(max_atoms);
     data.NN_angular.resize(max_atoms);
     data.NL_radial.resize(max_radial_pairs);
@@ -399,13 +400,13 @@ static __global__ void apply_ann(
 }
 
 static __global__ void zero_force(
-  const int N, float* g_fx, float* g_fy, float* g_fz, float* g_vxx, float* g_vyy, float* g_vzz)
+  const int N, double* g_fx, double* g_fy, double* g_fz, float* g_vxx, float* g_vyy, float* g_vzz)
 {
   int n1 = threadIdx.x + blockIdx.x * blockDim.x;
   if (n1 < N) {
-    g_fx[n1] = 0.0f;
-    g_fy[n1] = 0.0f;
-    g_fz[n1] = 0.0f;
+    g_fx[n1] = 0.0;
+    g_fy[n1] = 0.0;
+    g_fz[n1] = 0.0;
     g_vxx[n1] = 0.0f;
     g_vyy[n1] = 0.0f;
     g_vzz[n1] = 0.0f;
@@ -883,9 +884,9 @@ static __global__ void find_force_radial(
   const float* __restrict__ g_y12,
   const float* __restrict__ g_z12,
   const float* __restrict__ g_Fp,
-  float* g_fx,
-  float* g_fy,
-  float* g_fz,
+  double* g_fx,
+  double* g_fy,
+  double* g_fz,
   float* g_virial)
 {
   int n1 = threadIdx.x + blockIdx.x * blockDim.x;
@@ -966,9 +967,9 @@ static __global__ void find_force_angular(
   const float* __restrict__ g_z12,
   const float* __restrict__ g_Fp,
   const float* __restrict__ g_sum_fxyz,
-  float* g_fx,
-  float* g_fy,
-  float* g_fz,
+  double* g_fx,
+  double* g_fy,
+  double* g_fz,
   float* g_virial)
 {
   int n1 = threadIdx.x + blockIdx.x * blockDim.x;
@@ -1059,9 +1060,9 @@ static __global__ void find_force_ZBL(
   const float* __restrict__ g_x12,
   const float* __restrict__ g_y12,
   const float* __restrict__ g_z12,
-  float* g_fx,
-  float* g_fy,
-  float* g_fz,
+  double* g_fx,
+  double* g_fy,
+  double* g_fz,
   float* g_virial,
   float* g_pe)
 {
@@ -1140,6 +1141,14 @@ static __global__ void find_force_ZBL(
     g_virial[n1 + N * 4] += s_virial_yz;
     g_virial[n1 + N * 5] += s_virial_zx;
     g_pe[n1] += s_pe;
+  }
+}
+
+static __global__ void store_force(int n, const double* sums, float* force)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    force[i] = static_cast<float>(sums[i]);
   }
 }
 
@@ -1265,19 +1274,23 @@ void GNEP::find_force(
       continue;
     }
 
-    zero_force<<<grid_size, block_size>>>(
-      dataset[device_id].N,
-      dataset[device_id].force.data(),
-      dataset[device_id].force.data() + dataset[device_id].N,
-      dataset[device_id].force.data() + dataset[device_id].N * 2,
-      dataset[device_id].virial.data(),
-      dataset[device_id].virial.data() + dataset[device_id].N,
-      dataset[device_id].virial.data() + dataset[device_id].N * 2);
-    GPU_CHECK_KERNEL
-
     GNEP_Data& data = contexts[device_id]->data;
     const ANN& ann = contexts[device_id]->ann;
     Dataset& shard = dataset[device_id];
+    // Accumulate cancelling neighbor contributions in double precision before rounding once.
+    double* fx = data.force_sum.data();
+    double* fy = fx + shard.N;
+    double* fz = fy + shard.N;
+    zero_force<<<grid_size, block_size>>>(
+      shard.N,
+      fx,
+      fy,
+      fz,
+      shard.virial.data(),
+      shard.virial.data() + shard.N,
+      shard.virial.data() + 2 * shard.N);
+    GPU_CHECK_KERNEL
+
     apply_ann<<<grid_size, block_size>>>(
       shard.N,
       ann,
@@ -1299,9 +1312,9 @@ void GNEP::find_force(
       contexts[device_id]->data.y12_radial.data(),
       contexts[device_id]->data.z12_radial.data(),
       contexts[device_id]->data.Fp.data(),
-      dataset[device_id].force.data(),
-      dataset[device_id].force.data() + dataset[device_id].N,
-      dataset[device_id].force.data() + dataset[device_id].N * 2,
+      fx,
+      fy,
+      fz,
       dataset[device_id].virial.data());
     GPU_CHECK_KERNEL
 
@@ -1318,9 +1331,9 @@ void GNEP::find_force(
       contexts[device_id]->data.z12_angular.data(),
       contexts[device_id]->data.Fp.data(),
       contexts[device_id]->data.sum_fxyz.data(),
-      dataset[device_id].force.data(),
-      dataset[device_id].force.data() + dataset[device_id].N,
-      dataset[device_id].force.data() + dataset[device_id].N * 2,
+      fx,
+      fy,
+      fz,
       dataset[device_id].virial.data());
     GPU_CHECK_KERNEL
 
@@ -1335,13 +1348,17 @@ void GNEP::find_force(
         contexts[device_id]->data.x12_angular.data(),
         contexts[device_id]->data.y12_angular.data(),
         contexts[device_id]->data.z12_angular.data(),
-        dataset[device_id].force.data(),
-        dataset[device_id].force.data() + dataset[device_id].N,
-        dataset[device_id].force.data() + dataset[device_id].N * 2,
+        fx,
+        fy,
+        fz,
         dataset[device_id].virial.data(),
         dataset[device_id].energy.data());
       GPU_CHECK_KERNEL
     }
+    const int num_components = 3 * shard.N;
+    store_force<<<(num_components - 1) / 256 + 1, 256>>>(
+      num_components, data.force_sum.data(), shard.force.data());
+    GPU_CHECK_KERNEL
 
     if (!calculate_error) {
       continue;
