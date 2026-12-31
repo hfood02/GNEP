@@ -8,6 +8,14 @@ Copyright (2025) Hongfu Huang.
 This is the GPUMD potential extension package GNEP (Gradient-optimized Neuroevolution Potential).
 This software is distributed under the GNU General Public License (GPL) version 3.
 
+## Single-GPU training benchmark
+
+The [six-dataset benchmark](./local/benchmark-20261230/) compares GNEP and
+full-batch NEP on one NVIDIA A100. It reports train RMSE at equal wall time
+and the time each method took to reach the same error targets.
+
+[English figures (PDF)](./local/benchmark-20261230/GNEP-NEP-train-RMSE.pdf) · [中文图集 (PDF)](./local/benchmark-20261230/GNEP-NEP-train-RMSE-zh.pdf) · [Data](./local/benchmark-20261230/data/)
+
 ## Prerequisites
 
 * You need to have a GPU card with compute capability no less than 3.5, a `CUDA` toolkit no older than `CUDA` 9.0 and A compiler that supports `C++14`.
