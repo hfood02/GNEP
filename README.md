@@ -44,6 +44,7 @@ GPU 0.
 ### input file `gnep.in`
 ```bash
 prediction          0
+#restart            0     # training only: 0 fresh, 1 resume, 2 fine-tune
 output_descriptor   2
 type                2 Ge Se
 cutoff              7 5
@@ -65,6 +66,76 @@ epoch               400
 seed                20260831  # optional reproducible initialization and shuffle
 
 ```
+
+## Resuming training and fine-tuning
+
+Use `restart` in `gnep.in` to choose how training starts. Omit it for
+`prediction 1`. To keep previous results, use a new working directory.
+GNEP appends to `loss.out` and replaces the model and checkpoint at each report.
+
+| Setting | When to use it | What GNEP loads |
+|---|---|---|
+| `restart 0` | Train from scratch | Ignores both `gnep.restart` and `nep.txt`. |
+| `restart 1` | Resume an interrupted run | Restores the full training state from a version 2 `gnep.restart`. |
+| `restart 2` | Fine-tune a saved potential | Loads weights and descriptor scales from a version 2 `gnep.restart`, or from a compatible `format_version 1` `nep.txt` if the checkpoint is absent. |
+
+**Omitting `restart` never resumes the original schedule.** Without
+`gnep.restart`, training starts from scratch even if `nep.txt` exists. With a
+version 2 checkpoint, GNEP starts a new fine-tuning run even if the previous
+run was interrupted. If an existing checkpoint fails validation, GNEP stops
+even when `nep.txt` is available.
+
+### Resume the original run
+
+If a 200-epoch run stopped after saving epoch 100, keep the original
+`gnep.in`, data files and `gnep.restart` together. Set these lines in
+`gnep.in` and run `gnep` again.
+
+```text
+restart 1
+epoch 200
+```
+
+Training continues at epoch 101. Keep the original **total** epoch count,
+model settings, training and test data (including order and labels), global
+batch size, loss weights, optimizer and learning-rate schedule. GNEP restores
+the weights, descriptor scales, Adam moments, clipping average, step count,
+batch order and shuffle generator. The saved shuffle state takes precedence
+over `seed`. You can change the GPU count, though floating-point reductions
+can affect bitwise reproducibility.
+
+GNEP atomically replaces `gnep.restart` at each report, every epoch by
+default. A version 2 file contains `# gnep_restart_version 2`. The first
+number on the `# progress` line is the last saved epoch. If training stopped
+during output, `loss.out` may contain later rows. Keep only rows through
+the saved epoch when joining the logs.
+
+### Fine-tune a saved potential
+
+If the original plan was `epoch 100` and it finished, `restart 1` cannot
+extend it to 200 epochs. To train for 100 more epochs, copy the checkpoint
+or the matching `nep.txt` into a new working directory with the data and
+`gnep.in`. Update the following settings and run `gnep`.
+
+```text
+restart 2
+epoch 100
+start_lr 0.0001
+stop_lr 1e-7
+```
+
+Adam, gradient clipping, batch shuffling and the learning-rate schedule
+start over. With the default schedule, the rate warms up from `stop_lr` to
+the new `start_lr`. You can change the data, global batch size and loss
+weights. Keep the element order, descriptors, network and ZBL settings
+unchanged. The separate `lr_cos_restart` keyword controls learning-rate
+cycles within a run.
+
+**Legacy checkpoints** contain weights only. Omitting `restart` preserves
+the old behavior of recomputing descriptor scales, which can change the
+potential. Both explicit loading modes reject these files. To fine-tune
+an older model, use `restart 2` with its compatible `nep.txt` and leave
+`gnep.restart` out of the new directory.
 
 ## Learning rate schedule
 
@@ -115,7 +186,7 @@ The double-precision SVD gives the minimum-norm solution for dependent
 compositions and a zero shift for missing elements. The network subtracts
 the output bias, so each bias starts at the negative of the fitted reference
 plus its usual random perturbation. The training labels are unchanged.
-Loading `gnep.restart` or predicting with `nep.txt` skips the fit.
+Loading a saved model or checkpoint skips the fit.
 
 ### Effect on training loss
 
