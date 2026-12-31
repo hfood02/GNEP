@@ -239,101 +239,122 @@ def deadline():
     return fig
 
 
-def thresholds():
-    fig, axes = make(
-        1,
-        1,
-        115,
-        tr("Time to match NEP at 10,000 generations", "达到 NEP 第 10,000 代训练误差所需的时间"),
-        tr("One A100   ·   Training logs", "单张 A100   ·   训练日志"),
-        left=0.026,
-        right=0.974,
-        top=0.818,
-        bottom=0.173,
-    )
-    info(
-        fig,
-        0.879,
+def peak_label(fig, rows, epochs, y):
+    timed = [r for r in rows if r["ratio"]]
+    assert timed and all(r["metric"] == "EFV" and r["generation"] == "10000" for r in rows)
+    peak = max(timed, key=lambda r: float(r["ratio"]))
+    seconds, ref = positive([peak["G_sec"], peak["N_sec"]])
+    speed = ref / seconds
+    assert np.isclose(speed, float(peak["ratio"])) and 0 < int(peak["G_epoch"]) <= epochs
+    label = material(peak["data"])
+    run = sorted({r["seed"] for r in rows}).index(peak["seed"]) + 1
+    size = peak["code"][1:].rstrip("L")
+    step = int(peak["G_epoch"])
+    saved = 1 - seconds / ref
+    fig.text(0.025, y, f"{speed:.1f}×", va="center", fontsize=20, weight="bold", color=teal)
+    fig.text(
+        0.175,
+        y + 0.025,
         tr(
-            "First report with energy, force and virial train RMSEs all at or below the corresponding NEP values.",
-            "取训练日志中能量、力和维里 RMSE 首次同时不高于 NEP 对应值的时刻。",
+            f"Peak GNEP speedup    ·    {label}, run {run}    ·    Batch {size}, {epochs:,} epochs",
+            f"GNEP 最高加速比    ·    {label}，第 {run} 次实验    ·    batch {size}，{epochs:,} 个 epoch",
         ),
+        va="center",
+        weight="bold",
+        fontsize=9.1,
     )
-    ax = axes[0, 0]
-    ax.set_axis_off()
+    fig.text(
+        0.175,
+        y - 0.025,
+        tr(
+            f"GNEP first met all three targets at epoch {step:,} in {seconds/60:.2f} min vs. {ref/60:.2f} min for NEP ({saved:.1%} less time).",
+            f"GNEP 在第 {step:,} 个 epoch 首次达到三项目标，用时 {seconds/60:.2f} 分钟。NEP 用时 {ref/60:.2f} 分钟，GNEP 节省 {saved:.1%}。",
+        ),
+        va="center",
+        fontsize=7.15,
+        color=grey,
+    )
+    return speed
+
+
+def thresholds():
     rows = [
         r
         for r in read("first_report")
         if r["code"] == "G4L" and r["metric"] == "EFV" and r["generation"] == "10000"
     ]
     assert len(rows) == 9 and sum(bool(r["ratio"]) for r in rows) == 8
+    fig, axes = make(
+        1,
+        1,
+        122,
+        tr("Time to match NEP at 10,000 generations", "达到 NEP 第 10,000 代训练误差所需的时间"),
+        tr("One A100   ·   Training logs", "单张 A100   ·   训练日志"),
+        left=0.026,
+        right=0.974,
+        top=0.771,
+        bottom=0.167,
+    )
+    speed = peak_label(fig, rows, 2000, 0.86)
+    a = axes[0, 0]
+    a.set_axis_off()
     seeds = sorted({r["seed"] for r in rows})
-    positions = [0, 0.148, 0.305, 0.439, 0.556, 0.595]
-    titles = [
-        tr("Dataset", "数据集"),
-        tr("Run", "实验"),
-        "GNEP epoch",
-        tr("GNEP (min)", "GNEP (分钟)"),
-        tr("NEP (min)", "NEP (分钟)"),
-        tr("Time ratio   NEP / GNEP", "耗时比   NEP / GNEP"),
+    start = 0.205
+    headings = [
+        (0, tr("Dataset", "数据集"), "left"),
+        (0.148, tr("Run", "实验"), "center"),
+        (start, tr("GNEP speedup    NEP time / GNEP time", "GNEP 加速比    NEP 耗时 / GNEP 耗时"), "left"),
+        (0.744, "GNEP epoch", "right"),
+        (0.879, tr("GNEP (min)", "GNEP (分钟)"), "right"),
+        (1, tr("NEP (min)", "NEP (分钟)"), "right"),
     ]
-    for i, (x, name) in enumerate(zip(positions, titles)):
-        ax.text(
-            x,
-            -0.93,
-            name,
-            ha=["left", "center", "right", "right", "right", "left"][i],
-            weight="bold",
-            size=7.4,
-        )
-    ax.axhline(-0.59, color=grey, lw=0.65)
+    for x, title, ha in headings:
+        a.text(x, -0.91, title, ha=ha, size=7.35, weight="bold")
+    a.axhline(-0.59, color=grey, lw=0.6)
     y = 0
     for k in names:
         sample = sorted([r for r in rows if r["data"] == k], key=lambda r: r["seed"])
-        ax.text(0, y + (len(sample) - 1) / 2, material(k), va="center", weight="bold", fontsize=7.5)
+        a.text(0, y + (len(sample) - 1) / 2, material(k), va="center", weight="bold", fontsize=7.35)
         for r in sample:
-            ratio = float(r["ratio"]) if r["ratio"] else None
-            ax.text(
-                positions[1],
-                y,
-                tr(str(1 + seeds.index(r["seed"])), f"第 {1+seeds.index(r['seed'])} 次"),
-                ha="center",
-                va="center",
-                color=grey,
-                fontsize=7.4,
-            )
             assert r["N_step"] == "10000"
-            epoch = f"{int(r['G_epoch']):,}" if r["G_epoch"] else "—"
-            ax.text(positions[2], y, epoch, ha="right", va="center", fontsize=7.7)
-            for x, field in zip(positions[3:5], ("G_sec", "N_sec")):
-                value = f"{float(r[field])/60:.2f}" if r[field] else "—"
-                ax.text(x, y, value, ha="right", va="center", fontsize=7.7)
-            x = positions[5]
-            if ratio:
-                assert 0 < ratio < 50 and np.isclose(ratio, float(r["N_sec"]) / float(r["G_sec"]))
-                width = (1 - x - 0.058) * ratio / 50
-                ax.barh(y, width, left=x, height=0.51, color=teal)
-                ax.text(x + width + 0.012, y, f"{ratio:.1f}×", va="center", weight="bold", fontsize=7.6)
+            run = seeds.index(r["seed"]) + 1
+            a.text(
+                0.148, y, tr(str(run), f"第 {run} 次"), ha="center", va="center", color=grey, fontsize=7.2
+            )
+            if r["ratio"]:
+                ratio = float(r["ratio"])
+                assert np.isclose(ratio, float(r["N_sec"]) / float(r["G_sec"]))
+                width = 0.376 * ratio / speed
+                a.barh(y, width, left=start, height=0.54, color=teal if ratio == speed else "#62A9A5")
+                a.text(start + width + 0.010, y, f"{ratio:.1f}×", va="center", weight="bold", fontsize=8.25)
             else:
-                ax.text(
-                    x,
-                    y,
-                    tr("Not reached in 2,000 epochs", "2,000 个 epoch 内未达到"),
-                    color=grey,
-                    va="center",
-                    fontsize=7.2,
-                )
+                a.text(start, y, "—", va="center", color=grey, fontsize=7.6)
+            values = [
+                f"{int(r['G_epoch']):,}" if r["G_epoch"] else "—",
+                f"{float(r['G_sec'])/60:.2f}" if r["G_sec"] else "—",
+                f"{float(r['N_sec'])/60:.2f}",
+            ]
+            for (x, _, _), value in zip(headings[3:], values):
+                a.text(x, y, value, ha="right", va="center", fontsize=7.55)
             y += 1
-        ax.axhline(y - 0.45, color=grid if k != names[-1] else grey, lw=0.55)
+        a.axhline(y - 0.45, color=grid if k != names[-1] else grey, lw=0.55)
         y += 0.1
-    ax.set(xlim=(0, 1), ylim=(y - 0.49, -1.5))
+    a.set(xlim=(0, 1), ylim=(y - 0.49, -1.4))
     info(
         fig,
-        0.089,
+        0.116,
         tr("GNEP   Batch 4, up to 2,000 epochs", "GNEP   batch 4，最多 2,000 个 epoch"),
         tr(
             "NEP   Full batch, population 50, reports every 100 generations",
             "NEP   全批量，种群大小 50，每 100 代记录一次",
+        ),
+    )
+    info(
+        fig,
+        0.076,
+        tr(
+            "Times use the first log entry meeting all three train RMSE targets (energy, force and virial). A dash marks no such entry.",
+            "以能量、力和维里训练集 RMSE 首次同时达到目标的日志为准。横线表示训练结束时尚无对应记录。",
         ),
     )
     source_line(fig)
@@ -344,25 +365,29 @@ def endpoints():
     fig, axes = make(
         1,
         1,
-        137,
-        tr("Train RMSE by training length", "不同训练长度下的耗时与训练集 RMSE"),
+        169,
+        tr("Time and train RMSE at fixed training lengths", "固定训练长度下的耗时与训练集 RMSE"),
         tr("One A100", "单张 A100"),
         left=0.027,
         right=0.973,
-        top=0.846,
+        top=0.874,
         bottom=0.120,
     )
     info(
         fig,
-        0.901,
-        tr("GNEP   Batch 4, 2,000 epochs", "GNEP   batch 4，2,000 个 epoch"),
+        0.917,
+        tr(
+            "GNEP   Batch 4, separate 200- and 2,000-epoch runs",
+            "GNEP   batch 4，分别训练 200 和 2,000 个 epoch",
+        ),
         tr("NEP   Full batch, population 50", "NEP   全批量，种群大小 50"),
     )
     a = axes[0, 0]
     a.set_axis_off()
-    rows = [r for r in read("checkpoints") if r["code"] == "G4L" and r["N_sec"]]
+    rows = [r for r in read("checkpoints") if r["code"] in ("G4", "G4L") and r["N_sec"]]
     specs = [
-        ("G", "10000", tr("GNEP   2,000 epochs", "GNEP   2,000 个 epoch")),
+        ("G4", "10000", tr("GNEP   200 epochs", "GNEP   200 个 epoch")),
+        ("G4L", "10000", tr("GNEP   2,000 epochs", "GNEP   2,000 个 epoch")),
         ("N", "10000", tr("NEP   10,000 gen.", "NEP   10,000 代")),
         ("N", "100000", tr("NEP   100,000 gen.", "NEP   100,000 代")),
     ]
@@ -370,34 +395,50 @@ def endpoints():
         tr("Dataset", "数据集"),
         tr("Method", "训练方法"),
         tr("Time (min)", "耗时 (分钟)"),
+        tr("Relative time", "相对耗时"),
         *[metric(q) for q in metrics],
     ]
-    anchors = [0, 0.169, 0.457, 0.633, 0.797, 1]
+    anchors = [0, 0.135, 0.391, 0.501, 0.67, 0.82, 1]
     for j, (x, t) in enumerate(zip(anchors, fields)):
         a.text(x, -0.43, t, fontsize=7.25, weight="bold", ha="left" if j < 2 else "right")
     a.axhline(-0.09, color=grey, lw=0.65)
     y = 0.53
     for k in names:
         group = []
-        for side, step, label in specs:
-            sample = [r for r in rows if r["data"] == k and r["generation"] == step]
+        seeds = {r["seed"] for r in rows if r["data"] == k and r["code"] == "G4L"}
+        for method, step, label in specs:
+            side = method[0]
+            code = method if side == "G" else "G4L"
+            sample = [r for r in rows if r["data"] == k and r["code"] == code and r["generation"] == step]
             if not sample:
                 assert k == "water" and step == "100000"
                 continue
+            assert len(sample) == len(seeds) and {r["seed"] for r in sample} == seeds
             fields = ["G_wall" if side == "G" else "N_sec", *[side + "_" + q for q in metrics]]
-            group.append((label, np.median(positive([[r[f] for f in fields] for r in sample]), axis=0)))
-        values = np.stack([g[1] for g in group])
+            group.append(
+                (method, label, np.median(positive([[r[f] for f in fields] for r in sample]), axis=0))
+            )
+        values = np.stack([v for _, _, v in group])
+        (baseline,) = [v[0] for method, _, v in group if method == "G4L"]
         a.text(0, y + 0.18, material(k), weight="bold", fontsize=7.4)
-        for i, (label, v) in enumerate(group):
+        for method, label, v in group:
             a.text(
                 anchors[1],
                 y + 0.18,
                 label,
-                color=teal if i == 0 else ink,
-                weight="bold" if i == 0 else "normal",
+                color=teal if method != "N" else ink,
+                weight="bold" if method != "N" else "normal",
                 fontsize=7.1,
             )
-            for j, x in enumerate(anchors[2:]):
+            a.text(
+                anchors[3],
+                y + 0.18,
+                f"{v[0]/baseline:.2f}×",
+                ha="right",
+                color=grey if method == "G4L" else ink,
+                fontsize=7.25,
+            )
+            for j, x in enumerate([anchors[2], *anchors[4:]]):
                 best = v[j] == values[:, j].min()
                 value = v[j] if j else v[j] / 60
                 a.text(
@@ -405,14 +446,22 @@ def endpoints():
                     y + 0.18,
                     f"{value:,.2f}",
                     ha="right",
-                    weight="bold" if best else "normal",
+                    weight="bold" if best and j else "normal",
                     fontsize=7.25,
                 )
             y += 1
         a.axhline(y - 0.40, color=grid if k != names[-1] else grey, lw=0.55)
         y += 0.24
     a.set(xlim=(0, 1), ylim=(y - 0.55, -1.12))
-    info(fig, 0.073, paired_note(), tr("Bold = minimum", "每组最小值加粗"))
+    info(
+        fig,
+        0.092,
+        tr(
+            "Relative time uses GNEP at 2,000 epochs as 1.00× for each dataset. Bold indicates the lowest RMSE in each column.",
+            "各数据集以 GNEP 训练 2,000 个 epoch 的用时为 1.00×。各项 RMSE 的最小值加粗。",
+        ),
+    )
+    info(fig, 0.062, paired_note())
     source_line(fig)
     return fig
 
@@ -421,68 +470,78 @@ def batches():
     fig, axes = make(
         1,
         2,
-        101,
-        tr("GNEP batch size at 200 epochs", "GNEP 训练 200 个 epoch 时的批量对比"),
+        112,
+        tr("GNEP training across five batch sizes", "五档 batch 下的 GNEP 训练表现"),
         tr("One A100   ·   Six datasets", "单张 A100   ·   六个数据集"),
-        left=0.107,
-        right=0.964,
-        top=0.718,
-        bottom=0.277,
-        wspace=0.267,
+        left=0.106,
+        right=0.966,
+        top=0.706,
+        bottom=0.255,
+        wspace=0.135,
     )
-    info(
-        fig,
-        0.851,
-        tr(
-            "Reference   Full-batch NEP, population 50, 10,000 generations",
-            "对照为全批量 NEP，种群大小 50，训练 10,000 代。",
-        ),
-    )
-    rows = [r for r in read("checkpoints") if r["generation"] == "10000" and r["code"] != "G4L"]
+    rows = [r for r in read("checkpoints") if r["generation"] == "10000" and r["code"] in short_runs]
+    events = [
+        r
+        for r in read("first_report")
+        if r["code"] in short_runs and r["metric"] == "EFV" and r["generation"] == "10000"
+    ]
+    assert len(events) == 45
+    peak_label(fig, events, 200, 0.847)
     ax, bx = axes[0]
-    panel(ax, 0, tr("Total training time (min)", "六个数据集的总耗时 (分钟)"))
-    panel(bx, 1, tr("Runs matching all three train RMSEs", "三项训练集 RMSE 均达标的次数"))
-    for a, lim, at in [(ax, 18.3, [0, 4, 8, 12, 16]), (bx, 12.2, [0, 3, 6, 9, 12])]:
-        strip(a, ["Batch " + batch(m) for m in short_runs], True)
-        a.set_xticks(at)
-        a.set_xlim(0, lim)
-        a.spines["left"].set_visible(True)
+    panel(ax, 0, tr("Total time for 200 epochs (min)", "训练 200 个 epoch 的总耗时 (分钟)"))
+    panel(bx, 1, tr("RMSE after 200 epochs vs. NEP", "训练 200 个 epoch 后的 RMSE 变化"))
+    labels = ["Batch " + batch(m) for m in short_runs]
+    strip(ax, labels, True)
+    ax.set_xlim(0, 18.3)
+    ax.set_xticks([0, 4, 8, 12, 16])
+    ax.spines["left"].set_visible(True)
+    bx.set_axis_off()
+    bx.set(xlim=(0, 3), ylim=(len(labels) - 0.5, -0.5))
     for i, code in enumerate(short_runs):
         cases = [r for r in rows if r["code"] == code]
         assert len(cases) == 12
-        times = []
+        totals = []
         for s in sorted({r["seed"] for r in cases}):
             group = [r for r in cases if r["seed"] == s]
             assert {r["data"] for r in group} == set(names)
-            times.append(sum(float(r["G_wall"]) for r in group) / 60)
-        assert len(times) == 2
-        total = np.mean(positive(times))
-        count = sum(int(r["meets_EFV"]) for r in cases)
-        for a, x, t in [(ax, total, f"{total:.2f}"), (bx, count, f"{count} / 12")]:
-            a.barh(i, x, height=0.49, color=teal)
-            a.annotate(
-                t,
-                (x, i),
-                xytext=(4, 0),
-                textcoords="offset points",
-                va="center",
-                fontsize=7.45,
-                weight="bold",
-            )
+            totals.append(sum(float(r["G_wall"]) for r in group) / 60)
+        assert len(totals) == 2
+        total = np.mean(positive(totals))
+        ax.barh(i, total, height=0.50, color=teal)
+        ax.annotate(
+            f"{total:.2f}",
+            (total, i),
+            xytext=(4, 0),
+            textcoords="offset points",
+            va="center",
+            fontsize=7.6,
+            weight="bold",
+        )
+        change = np.median(
+            positive([[r["G_" + q] for q in metrics] for r in cases])
+            / positive([[r["N_" + q] for q in metrics] for r in cases])
+            - 1,
+            axis=0,
+        )
+        for j, v in enumerate(change):
+            bx.text(j + 0.5, i, f"{v:+.1%}".replace("-", "−"), fontsize=8, ha="center", va="center")
+        bx.axhline(i + 0.5, color=grid, lw=0.5)
+    for j, label in enumerate([tr("Energy", "能量"), tr("Force", "力"), tr("Virial", "维里")]):
+        bx.text(j + 0.5, -0.425, label, ha="center", va="center", fontsize=6.9, color=grey, weight="bold")
     info(
         fig,
-        0.139,
+        0.135,
         tr(
-            "Time sums the six runs for each seed, averaged over two seeds.",
-            "每个随机种子下分别加总六个数据集的训练耗时，再取两次的平均值。",
+            "Time sums all six datasets, averaged over two seeds. RMSE changes are medians of 12 pairs. Negative values favor GNEP.",
+            "六个数据集的总耗时取两个随机种子的平均值。RMSE 变化取 12 组配对的中位数，负值表示 GNEP 误差更低。",
         ),
     )
     info(
         fig,
-        0.091,
+        0.092,
         tr(
-            "Each dataset has two paired runs. Matching requires final energy, force and virial RMSEs at or below NEP.",
-            "每个数据集做两次配对实验。末轮能量、力和维里 RMSE 均不高于 NEP 记为达标。",
+            "Targets are the logged energy, force and virial train RMSEs of full-batch NEP at 10,000 generations (population 50).",
+            "目标取自全批量 NEP（种群大小 50）第 10,000 代训练日志中的能量、力和维里 RMSE。",
         ),
     )
     source_line(fig)
@@ -607,8 +666,8 @@ def convergence(k, series, final, data):
 
 def figures():
     configure()
-    yield "equal-time", deadline()
     yield "first-report", thresholds()
+    yield "equal-time", deadline()
     yield "endpoints", endpoints()
     yield "batches", batches()
     info = {r["data"]: r for r in read("sets")}

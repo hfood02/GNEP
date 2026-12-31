@@ -2,29 +2,45 @@
 
 [English PDF](GNEP-NEP-train-RMSE.pdf) · [中文图集](GNEP-NEP-train-RMSE-zh.pdf) · [English figures](figures) · [中文单图](figures-zh) · [Data](data)
 
+## Peak GNEP training speedup
+
+GNEP reached the three train RMSE targets up to **252.2× faster** in the
+200-epoch runs and **47.6× faster** in the 2,000-epoch runs. Both peaks
+occurred on liquid water with batch size 4 and the second seed. Full-batch
+NEP used a population of 50.
+
+| GNEP schedule | First matching epoch | GNEP time | NEP time | Peak speedup |
+|---|---:|---:|---:|---:|
+| [200 epochs](figures/batches.png) | 121 | 74.53 s | 18,795.07 s | **252.2×** |
+| [2,000 epochs](figures/first-report.png) | 661 | 394.67 s | 18,795.07 s | **47.6×** |
+
+Each schedule used its own learning rate decay. Times refer to the first
+log entry where energy, force and virial RMSEs were all at or below
+the paired NEP values at 10,000 generations.
+
+![GNEP speedup by dataset and run for the 2,000-epoch schedule](figures/first-report.png)
+
 ## Train RMSE at equal training time
 
-GNEP ran for **2,000 epochs with batch size 4**. Full-batch NEP used a
-**population of 50**. At the end of each GNEP run, its energy, force and
-virial RMSEs were lower than the last available NEP values in all nine
-paired runs. On GST, the median force RMSE after 7.03 minutes was
-159.5 meV/Å for GNEP and 240.1 meV/Å for NEP.
+In all nine pairs, GNEP finished 2,000 epochs with lower energy, force
+and virial RMSEs than NEP achieved in the same time. On GST, the median
+force RMSE after 7.03 minutes was 159.5 meV/Å for GNEP and
+240.1 meV/Å for NEP.
 
 ![Energy, force and virial train RMSE by dataset](figures/equal-time.png)
 
-## Time to the NEP result at 10,000 generations
+## Training length and batch size
 
-In eight of nine pairs, GNEP reached all three thresholds in the same
-training log entry within 2,000 epochs. Carbon missed the virial target.
-GNEP logs accumulate errors during the updates in an epoch. These times
-refer to the first qualifying log entry.
+The [fixed-length comparison](figures/endpoints.png) uses separate GNEP
+runs of 200 and 2,000 epochs at batch size 4. NEP results are shown at
+10,000 and 100,000 generations, except for water, which ended at 10,000.
 
-![Minutes to the first qualifying report and GNEP epoch](figures/first-report.png)
+![Wall time and train RMSE for GNEP at 200 and 2,000 epochs and NEP at fixed generations](figures/endpoints.png)
 
-[Fixed training lengths](figures/endpoints.png) · [Batch sizes 1, 2, 4, 16 and 32 at 200 epochs](figures/batches.png)
-
-At 100,000 NEP generations, GNEP still had lower force RMSE in all seven
-available pairs. NEP had lower energy RMSE in five of those pairs.
+Across the six datasets, increasing the GNEP batch size from 1 to 32
+reduced total training time for 200 epochs from **15.66 to 3.79 minutes**
+(4.13×). The [batch comparison](figures/batches.png) shows the median percentage change in
+each train RMSE relative to NEP at 10,000 generations.
 
 ## Training sets and learning curves
 
@@ -70,6 +86,12 @@ value per structure, force three components per atom and virial six per
 labeled structure. Carbon has 356 structures with virial labels. NEP
 reports one full training batch. The [curves](data/curves.csv.gz) show
 median logged RMSE and median wall time at each epoch or generation.
+
+Speedup is NEP time divided by GNEP time. GNEP accumulates errors across
+updates within an epoch. The 2,000-epoch schedule has paired times to
+target for eight of the nine runs. All nine contribute to the equal-time
+and fixed-length comparisons. The fixed-length table uses the
+2,000-epoch GNEP time as 1.00× for each dataset.
 
 Timing starts at process launch and includes initialization and output.
 [Equal time](data/matched.csv) uses the last NEP report by GNEP exit
