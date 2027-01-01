@@ -27,8 +27,10 @@ and the time each method took to reach the same error targets.
   and `nep` targets can be built separately when needed.
 
 ## Run
-Go to the directory containing `gnep.in` and the training data, then select the
-GPU devices with `CUDA_VISIBLE_DEVICES`:
+Place `gnep.in`, `train.xyz` and, optionally, `test.xyz` in the same directory.
+Use the NEP training data format. Run `gnep` from that directory. On a
+workstation, select GPUs with `CUDA_VISIBLE_DEVICES` as shown below. Under
+Slurm, keep the GPU selection assigned to the job.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 path/to/gnep
@@ -41,20 +43,24 @@ device after applying `CUDA_VISIBLE_DEVICES`; it does not need to be physical
 GPU 0.
 
 ## How to use?
-### input file `gnep.in`
-```bash
+### Training input `gnep.in`
+
+Set `type` to the element count followed by the element symbols in your data.
+GNEP uses three-body angular descriptors. For training, set `l_max` from
+2 to 8 and use an angular cutoff of at least 3 Å for each element.
+
+```text
 prediction          0
 #restart            0     # training only: 0 fresh, 1 resume, 2 fine-tune
-output_descriptor   2
 type                2 Ge Se
 cutoff              7 5
 n_max               10 8
-l_max               4     # only 3-body：max 8
+l_max               4
 basis_size          8 8
 neuron              70
 #energy_shift       1
-#lambda_e           1.0          
-#lambda_f           2.0        
+#lambda_e           1.0
+#lambda_f           2.0
 #lambda_v           0.1
 #weight_decay       0.0001  # Applicable to AdamW
 #start_lr           0.001
@@ -63,15 +69,59 @@ neuron              70
 #lr_cos_restart     1 1 10 2.0 0.8   # minimal: lr_cos_restart 1
 batch               4     # global batch size across all visible GPUs
 epoch               400
+#output_interval    1
 seed                20260831  # optional reproducible initialization and shuffle
-
 ```
+
+`epoch` counts passes through the training set. Use a nonnegative integer
+for `seed` to control initialization and shuffling. The default loss weights
+are `lambda_e 1`, `lambda_f 2` and `lambda_v 0.1`. The learning rates
+(`start_lr 1e-3`, `stop_lr 1e-7` by default) and `weight_decay` (default
+`0`) must be nonnegative.
+
+### Training outputs
+
+Set `output_interval N` to a positive integer (default `1`). GNEP reports
+every `N` epochs and at the final epoch. The interval leaves the optimizer
+updates unchanged.
+
+| Files | When GNEP writes them |
+|---|---|
+| `loss.out` | Appends one row per report. Training errors use the predictions from each optimization step. |
+| `nep.txt`, `gnep.restart` | Replaces both at each report. The checkpoint is replaced atomically after the other files finish. |
+| `*_test.out` | Replaces the test predictions at each report if `test.xyz` is present. |
+| `*_train.out` | Replaces the training predictions every `10 × N` epochs. For `N > 1`, also writes them at the final epoch. |
+| `nep_*_epoch*.txt` | Saves a separate model snapshot every 100 epochs regardless of `N`. |
+
+The energy, force, virial and stress files use the model after the last
+update of the reported epoch. Their errors can therefore differ from the
+training errors in `loss.out`. GNEP finishes pending writes before the next
+report and before normal exit.
+
+When training uses multiple batches, GNEP first sorts configurations by
+reference total energy and distributes them across batches in round-robin
+order. The `*_train.out` files follow that batch order. Standalone prediction
+keeps the order in `train.xyz`. Match configurations and their atom rows
+before comparing the two outputs.
+
+### Prediction and use in GPUMD
+
+To evaluate a saved model, put the configurations in `train.xyz` alongside
+`nep.txt` and `gnep.in`. Set `prediction 1`, omit `restart` and keep the
+training element order, descriptors, network size and ZBL settings. Run
+`gnep` to write `energy_train.out`, `force_train.out`, `virial_train.out`
+and `stress_train.out`. To append scaled descriptors to `descriptor.out`,
+use `output_descriptor 1` for one mean vector per configuration or
+`output_descriptor 2` for one vector per atom.
+
+GNEP exports `nep.txt` and snapshots in `format_version 1`. Use
+`potential nep.txt` in GPUMD's `run.in`. GNEP also reads its older
+`nep5` and `nep5_zbl` models for prediction only.
 
 ## Resuming training and fine-tuning
 
 Use `restart` in `gnep.in` to choose how training starts. Omit it for
 `prediction 1`. To keep previous results, use a new working directory.
-GNEP appends to `loss.out` and replaces the model and checkpoint at each report.
 
 | Setting | When to use it | What GNEP loads |
 |---|---|---|
@@ -104,11 +154,13 @@ batch order and shuffle generator. The saved shuffle state takes precedence
 over `seed`. You can change the GPU count, though floating-point reductions
 can affect bitwise reproducibility.
 
-GNEP atomically replaces `gnep.restart` at each report, every epoch by
-default. A version 2 file contains `# gnep_restart_version 2`. The first
-number on the `# progress` line is the last saved epoch. If training stopped
-during output, `loss.out` may contain later rows. Keep only rows through
-the saved epoch when joining the logs.
+A version 2 file starts with the weights. The lines beginning with `#`
+include `# gnep_restart_version 2`, the model and training settings, data
+fingerprints, training state and a checksum. The three values on the
+`# progress` line give the saved epoch, update count and last learning rate.
+If training stopped during output, `loss.out` may contain later rows. Keep
+only rows through the saved epoch when joining logs. Elapsed time starts
+at zero in each process.
 
 ### Fine-tune a saved potential
 
@@ -215,12 +267,26 @@ The comparison used `type 3 Ge Sb Te`, `cutoff 6 4`, `n_max 4 4`,
 `basis_size 8 8`, `l_max 4`, `neuron 30`, `start_lr 0.002`, and
 energy, force and virial loss weights of 1, 2 and 0.1, respectively.
 
+## Descriptor scaling and numerical precision
+
+For fresh training, GNEP finds each descriptor's range across the entire
+training set and all GPUs. It scales the channel by the reciprocal of the
+range. If the range is at most `64 × float_epsilon × max(1, max_abs)`, the
+scale is one. Here `max_abs` is the largest absolute value in the channel.
+This avoids amplifying roundoff for isolated atoms and symmetric cells.
+
+GNEP sums force contributions on each atom in double precision with
+compensation, then rounds the force to single precision for training and
+prediction. Parallel reductions can still produce small differences with
+the same seed.
+
 ## Global batch size and multi-GPU efficiency
 
-`batch` is the number of complete configurations used by one global Adam
-update across all visible GPUs. It is **not** a per-GPU batch size. A
-configuration is assigned to exactly one GPU and its atoms and neighbor graph
-are never split between devices.
+`batch` sets the maximum number of configurations per Adam update across
+all visible GPUs. GNEP divides `M` training configurations as evenly as
+possible among `ceil(M / batch)` batches. For example, 10 configurations
+with `batch 4` give batches of sizes 4, 3 and 3 before shuffling. Each
+configuration and its neighbor graph stay on one GPU.
 
 The number of GPUs doing useful work in one step is:
 
@@ -233,7 +299,7 @@ Therefore:
 * `batch 1` is valid and trains correctly, but only one GPU is active per step.
 * For two GPUs, use a global batch of at least 2 to make both GPUs useful.
 * For four GPUs, use a global batch of at least 4 to make all four GPUs useful.
-* A final incomplete batch can activate fewer GPUs.
+* A smaller batch can activate fewer GPUs.
 * `batch 4` on four GPUs performs one synchronized update from four
   configurations. It is not the same as four independent `batch 1` updates.
 
