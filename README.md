@@ -288,53 +288,43 @@ possible among `ceil(M / batch)` batches. For example, 10 configurations
 with `batch 4` give batches of sizes 4, 3 and 3 before shuffling. Each
 configuration and its neighbor graph stay on one GPU.
 
-The number of GPUs doing useful work in one step is:
+Each step uses the smaller of the visible GPU count and the number of
+configurations in that step. In the example above, four visible GPUs give
+4, 3 and 3 active GPUs. Each step still makes one synchronized Adam update.
 
-```text
-active GPUs = min(visible GPUs, configurations in the current global batch)
-```
+**Keep the global batch size fixed when comparing GPU counts.** Increasing
+`batch` changes the number of updates per epoch and can change the training
+trajectory. Choose it for the optimization problem first.
 
-Therefore:
+### Choosing a GPU count
 
-* `batch 1` is valid and trains correctly, but only one GPU is active per step.
-* For two GPUs, use a global batch of at least 2 to make both GPUs useful.
-* For four GPUs, use a global batch of at least 4 to make all four GPUs useful.
-* A smaller batch can activate fewer GPUs.
-* `batch 4` on four GPUs performs one synchronized update from four
-  configurations. It is not the same as four independent `batch 1` updates.
+Larger batches give each GPU more work between synchronizations. On GST,
+two GPUs already reduced elapsed time at small batches. Four GPUs paid off
+most at larger batches.
 
-Keep the **same global batch** when comparing one-, two-, and four-GPU speed or
-numerical results. For example, use `batch 80` in all three runs rather than
-scaling it to 80, 160, and 320. Changing the global batch changes the number of
-configurations contributing to each Adam update and can change the training
-trajectory.
+| Global `batch` | Guidance for GST on NVIDIA A100 |
+|---|---|
+| 4–8 | Start with one or two GPUs. Four took longer than two at 4 and saved only 4% at 8. |
+| 16–32 | Two GPUs offer a balance. Four cut elapsed time by another 11–13% compared with two. |
+| 64–256 | Use four GPUs for the shortest runs. They saved 15–23% over two GPUs. |
 
-Very small configurations or a small global batch may be slower on multiple
-GPUs because host threads, gradient reduction, and synchronization cost more
-than the useful GPU calculation. Choose a batch large enough to provide useful
-work per device, while respecting GPU memory and the desired optimization
-behavior. Exclude the first warm-up step when benchmarking.
+One GPU used the fewest GPU-seconds (GPU count × elapsed time) at every
+batch size tested. At `batch 256`, 200 epochs took 16.66 s on one GPU,
+10.14 s on two and 7.83 s on four. Check your own workload at the intended
+batch size, since configuration sizes and communication costs vary.
 
-The following validation result is an example, not a performance guarantee. It
-used 3810 training configurations, 100 test configurations, the same global
-`batch 80`, and RTX 4090 GPUs:
+![GST speedup over one A100 for global batches 4 to 256. At batch 256, training reached 2.08× on two GPUs and 3.62× on four. End-to-end speedups were 1.64× and 2.13×.](./local/gnep-parallel-efficiency.png)
 
-| Visible GPUs | Median step time | Speedup vs. 1 GPU | Peak memory per GPU |
-|---:|---:|---:|---:|
-| 1 | 0.462856 s | 1.00x | 21582 MiB |
-| 2 | 0.263450 s | 1.76x | 11388 / 11246 MiB |
-| 4 | 0.151553 s | 3.05x | 6290 / 6068 / 6068 / 6074 MiB |
+The benchmark used 2,633 GST training configurations on one A100 node,
+200 epochs and the default `output_interval 1`. Each point averages three
+speedups, each measured against one GPU running the same GNEP version,
+global batch and seed. **Training** uses the cumulative training time in
+`loss.out`. **End to end** measures process start to exit, including
+initialization, evaluation, predictions and checkpoints.
 
-The estimated parallel efficiency is `eta = speedup / visible GPUs`: 87.8% for
-two GPUs and 76.4% for four GPUs in this workload. The left panel below shows
-that changing only the number of visible GPUs does not change the serialized
-Loss trajectory; the right panel compares measured and ideal linear speedup.
-
-![GNEP parallel Loss and multi-GPU efficiency](./local/gnep-parallel-efficiency.png)
-
-The one-, two-, and four-GPU runs produced identical serialized loss and RMSE
-trajectories. Their final model and restart values differed by at most
-`6e-8`, which is floating-point reduction noise.
+For each batch and seed, the one-, two- and four-GPU runs matched exactly
+in the reported loss and RMSE values, final predictions, model and restart
+file. Floating-point reductions can still differ internally.
 
 ## GPUMD & NEP Manual
 Some similar parameter settings and explanations can be found in the GPUMD manual:
