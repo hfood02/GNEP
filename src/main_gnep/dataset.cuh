@@ -100,7 +100,11 @@ public:
   void print_summary(const Parameters& para) const;
   void
   construct(Parameters& para, std::vector<Structure>& structures, int n1, int n2, int device_id);
-  void collect_errors(const Parameters& para, bool use_weight);
+  void collect_errors(
+    const Parameters& para,
+    bool use_weight,
+    float* pending = nullptr,
+    gpuStream_t stream = nullptr);
   float energy_error(int n) const { return error_cpu[n]; }
   float virial_error(int n) const { return has_virial[n] ? error_cpu[Nc + n] : 0.0f; }
   float force_error(int n) const { return error_cpu[2 * Nc + n]; }

@@ -23,6 +23,9 @@ struct Gradients {
     grad_sum.resize(static_cast<size_t>(Nc) * num_variables);
     local_sum.resize(num_variables);
   }
+  void reduce(int configurations, double* target, gpuStream_t stream);
+  GPU_Pinned_Vector<float> pending;
+  float* mapped = nullptr;
   GPU_Pinned_Vector<double> host_sum;
   GPU_Vector<double> peer_sum; // One row per remote device, allocated only on device zero.
   GPU_Vector<double> grad_sum;

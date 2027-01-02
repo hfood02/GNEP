@@ -1391,19 +1391,18 @@ void GNEP::find_force(
   const int device_id = shard.device_id;
   CHECK(cudaSetDevice(device_id));
   auto& replica = contexts[device_id]->data.parameters;
-  if (replica.size() > 0) {
-    if (require_grad && contexts[0]->gradients.peer_sum.size()) {
-      copy_peer_parameters<<<(replica.size() + 127) / 128, 128>>>(
-        replica.size(), contexts[0]->ann.w0[0], replica.data());
-      GPU_CHECK_KERNEL
-    } else if (require_grad) {
+  auto& device_grad = contexts[device_id]->gradients;
+  auto* peer = contexts[0]->gradients.peer_sum.data();
+  const bool grouped = require_grad && peer && shard.Nc < global_num_configurations;
+  if (replica.size() > 0 && !grouped) {
+    if (require_grad) {
       replica.copy_from_host_async(parameters, nullptr);
     } else {
       replica.copy_from_host(parameters);
     }
   }
-  if (require_grad) {
-    contexts[device_id]->gradients.grad_sum.fill(0.0);
+  if (require_grad && !grouped) {
+    device_grad.grad_sum.fill(0.0);
   }
 
   const int block_size = pair_block_size;
@@ -1459,6 +1458,14 @@ void GNEP::find_force(
     }
     stream = data.capture.get();
     CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  }
+  if (grouped) {
+    if (device_id > 0) {
+      copy_peer_parameters<<<(replica.size() + 127) / 128, 128, 0, stream>>>(
+        replica.size(), contexts[0]->ann.w0[0], replica.data());
+      GPU_CHECK_KERNEL
+    }
+    device_grad.grad_sum.fill_async(0.0, stream);
   }
   if (!cached) {
     gpu_find_neighbor_list<<<(shard.N - 1) / 256 + 1, 256>>>(
@@ -1856,6 +1863,15 @@ void GNEP::find_force(
       GPU_CHECK_KERNEL
     }
     if (stream) {
+      if (grouped) {
+        double* target = device_id ? peer + size_t(device_id - 1) * ann.num_para : nullptr;
+        device_grad.reduce(shard.Nc, target, stream);
+        if (device_grad.host_sum.size()) {
+          auto& local = shard.Nc == 1 ? device_grad.grad_sum : device_grad.local_sum;
+          local.copy_to_host_async(device_grad.host_sum.data(), ann.num_para, stream);
+        }
+        shard.collect_errors(para, true, device_grad.mapped, stream);
+      }
       cudaGraph_t graph;
       CHECK(cudaStreamEndCapture(stream, &graph));
       CHECK(cudaGraphInstantiate(&shard.training_graph, graph, nullptr, nullptr, 0));

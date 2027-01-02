@@ -391,7 +391,8 @@ static __global__ void gpu_sum_force_error(
   float* g_fx_ref,
   float* g_fy_ref,
   float* g_fz_ref,
-  float* error_gpu)
+  float* error_gpu,
+  float* mapped)
 {
   int tid = threadIdx.x;
   int bid = blockIdx.x;
@@ -435,15 +436,24 @@ static __global__ void gpu_sum_force_error(
   }
 
   if (tid == 0) {
-    error_gpu[bid] = s_error[0];
+    if (mapped) {
+      mapped[bid] = error_gpu[bid];
+      mapped[gridDim.x + bid] = error_gpu[gridDim.x + bid];
+      mapped[2 * gridDim.x + bid] = s_error[0];
+    } else {
+      error_gpu[2 * gridDim.x + bid] = s_error[0];
+    }
   }
 }
 
-void Dataset::collect_errors(const Parameters& para, bool use_weight)
+void Dataset::collect_errors(
+  const Parameters& para, bool use_weight, float* pending, gpuStream_t stream)
 {
-  CHECK(cudaSetDevice(device_id));
+  if (!stream) {
+    CHECK(gpuSetDevice(device_id));
+  }
   const int block_size = 256;
-  gpu_sum_force_error<<<Nc, block_size, sizeof(float) * block_size>>>(
+  gpu_sum_force_error<<<Nc, block_size, sizeof(float) * block_size, stream>>>(
     use_weight,
     para.force_delta,
     Na.data(),
@@ -456,7 +466,10 @@ void Dataset::collect_errors(const Parameters& para, bool use_weight)
     force_ref_gpu.data(),
     force_ref_gpu.data() + N,
     force_ref_gpu.data() + N * 2,
-    error_gpu.data() + 2 * Nc);
+    error_gpu.data(),
+    pending);
   GPU_CHECK_KERNEL
-  error_gpu.copy_to_host(error_cpu.data());
+  if (!pending) {
+    error_gpu.copy_to_host(error_cpu.data());
+  }
 }

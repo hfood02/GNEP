@@ -81,10 +81,11 @@ protected:
 private:
   GNEPRestart restart_;
   int output_threads_ = 1;
+  std::vector<std::vector<char>> force_blocks_;
   std::vector<char> force_buffer_ = std::vector<char>(256 * 1024);
   void evaluate_shard(
     Parameters& para, float* parameters, GNEPTrainingBatch& batch, bool train, int device_id);
-  void output(
+  bool output(
     bool is_stress,
     int num_components,
     FILE* fid,

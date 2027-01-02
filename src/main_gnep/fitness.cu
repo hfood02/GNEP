@@ -29,9 +29,13 @@ Major contributors:
 #include "utilities/nep_io/nep_model_file.cuh"
 
 #include <algorithm>
+#if defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 11
+#include <charconv>
+#endif
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <ctime>
 #include <iostream>
 #include <limits>
@@ -85,6 +89,20 @@ static __global__ void reduce_configuration_gradients(
   local_gradient[variable] = sum;
   if (peer_gradient) {
     peer_gradient[variable] = sum;
+  }
+}
+
+void Gradients::reduce(int configurations, double* target, gpuStream_t stream)
+{
+  if (configurations > 1 || target) {
+    const int variables = local_sum.size();
+    const int block_size = 256;
+    reduce_configuration_gradients<<<
+      (variables + block_size - 1) / block_size,
+      block_size,
+      0,
+      stream>>>(configurations, variables, grad_sum.data(), local_sum.data(), target);
+    GPU_CHECK_KERNEL
   }
 }
 
@@ -600,18 +618,13 @@ void Fitness::evaluate_shard(
     auto* peer_sum = potential->getGradients(0).peer_sum.data();
     double* target =
       peer_sum && device_id ? peer_sum + size_t(device_id - 1) * number_of_variables : nullptr;
-    if (shard.Nc > 1 || target) {
-      const int reduction_block_size = 256;
-      const int reduction_grid_size =
-        (number_of_variables + reduction_block_size - 1) / reduction_block_size;
-      reduce_configuration_gradients<<<reduction_grid_size, reduction_block_size>>>(
-        shard.Nc,
-        number_of_variables,
-        gradients.grad_sum.data(),
-        gradients.local_sum.data(),
-        target);
-      GPU_CHECK_KERNEL
+    if (peer_sum && batch.shards.size() > 1 && shard.training_graph) {
+      CHECK(gpuStreamSynchronize(nullptr));
+      check_gpu_errors();
+      std::copy_n(gradients.pending.data(), shard.error_cpu.size(), shard.error_cpu.data());
+      return;
     }
+    gradients.reduce(shard.Nc, target, nullptr);
     auto& local = shard.Nc == 1 ? gradients.grad_sum : gradients.local_sum;
     if (batch.shards.size() == 1) {
       optimizer->update_device(lr, local.data());
@@ -673,6 +686,12 @@ void Fitness::compute(Parameters& para)
     if (peer) {
       primary.peer_sum.resize(size_t(devices - 1) * number_of_variables);
       updated.create(0);
+      for (int id = 0; id < devices; ++id) {
+        DeviceGuard guard(id);
+        auto& g = potential->getGradients(id);
+        g.pending.resize(size_t(para.batch_size) * 3, static_cast<unsigned>(gpuHostAllocMapped));
+        CHECK(gpuHostGetDevicePointer(reinterpret_cast<void**>(&g.mapped), g.pending.data(), 0));
+      }
     }
     auto evaluate = [&](int device_id, GNEPTrainingBatch& batch, bool train) {
       if (train && peer && device_id > 0) {
@@ -1001,7 +1020,44 @@ void Fitness::update_learning_rate_cos_restart(
   lr = stop_lr + (cycle_max_lr - stop_lr) * smooth_progress;
 }
 
-void Fitness::output(
+static char* append_prediction(char* out, char* end, double value, char separator)
+{
+  if (!out || out >= end)
+    return nullptr;
+#if defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 11
+  const auto result = std::to_chars(out, end - 1, value, std::chars_format::general, 6);
+  if (result.ec != std::errc())
+    return nullptr;
+  out = result.ptr;
+#else
+  const int length = snprintf(out, end - out, "%g", value);
+  if (length < 0 || length >= end - out)
+    return nullptr;
+  out += length;
+#endif
+  *out++ = separator;
+  return out;
+}
+
+static int format_force_row(
+  char* buffer, size_t size, const float* force, size_t stride, const char* reference)
+{
+  char* out = buffer;
+  for (int d = 0; d < 3; ++d) {
+    out = append_prediction(out, buffer + size, force[d * stride], reference || d < 2 ? ' ' : '\n');
+  }
+  if (!out)
+    return -1;
+  const size_t length = reference ? strlen(reference) : 0;
+  if (length >= static_cast<size_t>(buffer + size - out))
+    return -1;
+  if (length)
+    memcpy(out, reference, length);
+  out[length] = 0;
+  return static_cast<int>(out - buffer + length);
+}
+
+bool Fitness::output(
   bool is_stress,
   int num_components,
   FILE* fid,
@@ -1010,6 +1066,8 @@ void Fitness::output(
   Dataset& dataset)
 {
   for (int nc = 0; nc < dataset.Nc; ++nc) {
+    char row[256];
+    char* out = row;
     for (int n = 0; n < num_components; ++n) {
       int offset = n * dataset.N + dataset.Na_sum_cpu[nc];
       float data_nc = 0.0f;
@@ -1017,9 +1075,13 @@ void Fitness::output(
         data_nc += prediction[offset + m];
       }
       if (!is_stress) {
-        fprintf(fid, "%g ", data_nc / dataset.Na_cpu[nc]);
+        out = append_prediction(out, row + sizeof(row), data_nc / dataset.Na_cpu[nc], ' ');
       } else {
-        fprintf(fid, "%g ", data_nc / dataset.structures[nc].volume * PRESSURE_UNIT_CONVERSION);
+        out = append_prediction(
+          out,
+          row + sizeof(row),
+          data_nc / dataset.structures[nc].volume * PRESSURE_UNIT_CONVERSION,
+          ' ');
       }
     }
     for (int n = 0; n < num_components; ++n) {
@@ -1027,13 +1089,13 @@ void Fitness::output(
       if (is_stress) {
         ref_value *= dataset.Na_cpu[nc] / dataset.structures[nc].volume * PRESSURE_UNIT_CONVERSION;
       }
-      if (n == num_components - 1) {
-        fprintf(fid, "%g\n", ref_value);
-      } else {
-        fprintf(fid, "%g ", ref_value);
-      }
+      out =
+        append_prediction(out, row + sizeof(row), ref_value, n == num_components - 1 ? '\n' : ' ');
     }
+    if (!out || fwrite(row, 1, out - row, fid) != static_cast<size_t>(out - row))
+      return false;
   }
+  return true;
 }
 
 void Fitness::write_gnep_txt(FILE* fid_gnep, Parameters& para, float* parameters)
@@ -1239,9 +1301,21 @@ const char* Fitness::write_predictions(bool training)
   }
   for (int i = 0; !failed && i < (training ? num_batches : 1); ++i) {
     Dataset& dataset = training ? train_set[i].prediction() : test_set[0];
-    output(false, 1, files[1], dataset.energy_cpu.data(), dataset.energy_ref_cpu.data(), dataset);
-    output(false, 6, files[2], dataset.virial_cpu.data(), dataset.virial_ref_cpu.data(), dataset);
-    output(true, 6, files[3], dataset.virial_cpu.data(), dataset.virial_ref_cpu.data(), dataset);
+    if (!output(
+          false, 1, files[1], dataset.energy_cpu.data(), dataset.energy_ref_cpu.data(), dataset)) {
+      failed = names[1];
+      break;
+    }
+    if (!output(
+          false, 6, files[2], dataset.virial_cpu.data(), dataset.virial_ref_cpu.data(), dataset)) {
+      failed = names[2];
+      break;
+    }
+    if (!output(
+          true, 6, files[3], dataset.virial_cpu.data(), dataset.virial_ref_cpu.data(), dataset)) {
+      failed = names[3];
+      break;
+    }
   }
   for (int i : {1, 0, 2, 3}) {
     if (files[i]) {
@@ -1269,13 +1343,8 @@ bool Fitness::write_forces(FILE* file, bool training)
     if (text.empty()) {
       text.resize(dataset.N);
       for (int n = 0; n < dataset.N; ++n) {
-        const int length = snprintf(
-          text[n].data(),
-          text[n].size(),
-          "%g %g %g\n",
-          dataset.force_ref_cpu[n],
-          dataset.force_ref_cpu[n + dataset.N],
-          dataset.force_ref_cpu[n + dataset.N * 2]);
+        const int length = format_force_row(
+          text[n].data(), text[n].size(), dataset.force_ref_cpu.data() + n, dataset.N, nullptr);
         if (length < 0 || static_cast<size_t>(length) >= text[n].size()) {
           return false;
         }
@@ -1303,7 +1372,8 @@ bool Fitness::write_forces(FILE* file, bool training)
   }
 
   // Bound temporary text per thread and publish contiguous ranges in file order.
-  std::vector<std::vector<char>> blocks(count);
+  force_blocks_.resize(count);
+  std::vector<size_t> lengths(count);
   const size_t capacity = size_t(count) * 32768;
   for (size_t offset = 0; offset < rows; offset += capacity) {
     const size_t size = std::min(capacity, rows - offset);
@@ -1311,8 +1381,10 @@ bool Fitness::write_forces(FILE* file, bool training)
     auto format = [&](int part) {
       const size_t first = offset + size * part / parts;
       const size_t last = offset + size * (part + 1) / parts;
-      auto& block = blocks[part];
-      block.resize((last - first) * 2 * source(0).force_reference_text.front().size());
+      auto& block = force_blocks_[part];
+      const size_t bytes = (last - first) * 2 * source(0).force_reference_text.front().size();
+      if (block.size() < bytes)
+        block.resize(bytes);
       size_t used = 0;
       int i = std::upper_bound(offsets.begin(), offsets.end(), first) - offsets.begin() - 1;
       for (size_t row = first; row < last; ++i) {
@@ -1320,22 +1392,20 @@ bool Fitness::write_forces(FILE* file, bool training)
         const size_t end = std::min(last, offsets[i + 1]);
         for (; row < end; ++row) {
           const size_t n = row - offsets[i];
-          const int written = snprintf(
+          const int written = format_force_row(
             block.data() + used,
             block.size() - used,
-            "%g %g %g %s",
-            dataset.force_cpu[n],
-            dataset.force_cpu[n + dataset.N],
-            dataset.force_cpu[n + 2 * dataset.N],
+            dataset.force_cpu.data() + n,
+            dataset.N,
             dataset.force_reference_text[n].data());
           if (written < 0 || static_cast<size_t>(written) >= block.size() - used) {
-            block.clear();
+            lengths[part] = 0;
             return;
           }
           used += written;
         }
       }
-      block.resize(used);
+      lengths[part] = used;
     };
     std::vector<std::thread> threads;
     for (int i = 1; i < parts; ++i) {
@@ -1346,8 +1416,8 @@ bool Fitness::write_forces(FILE* file, bool training)
       thread.join();
     }
     for (int i = 0; i < parts; ++i) {
-      const auto& block = blocks[i];
-      if (block.empty() || fwrite(block.data(), 1, block.size(), file) != block.size()) {
+      const auto& block = force_blocks_[i];
+      if (!lengths[i] || fwrite(block.data(), 1, lengths[i], file) != lengths[i]) {
         return false;
       }
     }
