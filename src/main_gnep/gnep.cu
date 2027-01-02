@@ -39,6 +39,7 @@ Major contributors:
 
 #include "utilities/gpu_vector.cuh"
 #include <algorithm>
+#include <utility>
 
 static __global__ void gpu_find_neighbor_list(
   const GNEP::ParaMB paramb,
@@ -919,7 +920,7 @@ static __global__ void finish_descriptor_gradient(
 }
 // Keep the per-pair reduction of w1 and b0, adding the energy term once on
 // the first radial pair. Reassociating these sums can amplify Adam roundoff.
-template <bool Angular, bool Expand>
+template <bool Angular>
 static __device__ __forceinline__ void accumulate_output_gradient(
   int i,
   int j,
@@ -975,7 +976,7 @@ static __device__ __forceinline__ void accumulate_output_gradient(
     const float deriv = 1.0f - x * x;
     const float curvature = ann.w1[t][h] * (-2.0f * x * deriv);
     float f[2][3] = {}, v[2][6] = {};
-#pragma unroll(Expand ? 4 : 1)
+#pragma unroll 4
     for (int m = 0; m < (Angular ? p.dim_angular : n_max + 1); ++m) {
       const int d = m + (Angular ? p.n_max_radial + 1 : 0);
       const float w = ann.w0[t][h * ann.dim + d];
@@ -1028,39 +1029,30 @@ static __global__ void coefficient_gradient(
   const int basis = (Angular ? p.basis_size_angular : p.basis_size_radial) + 1;
   double* grad =
     gradients.copy(threadIdx.x) + loss.batch[i] * ann.num_para + ann.num_ann + pair.type_pair;
-  // Preserve the generic angular loop order and its rounding.
-  accumulate_output_gradient<Angular, !Angular || Order == 4>(
+  accumulate_output_gradient<Angular>(
     i, j, basis, pair, loss, p, ann, sum_s, scaler, hidden, gradients.copy(blockIdx.x));
   if (Angular) {
     for (int k = blockIdx.y; k < basis; k += gridDim.y) {
-      constexpr int size = Order ? Order * (Order + 2) : NUM_OF_ABC;
+      constexpr int size = Angular ? Order * (Order + 2) : 1;
       float s[size], grad_s[3 * size];
-      calculate_s_i1(
-        Order ? Order : p.L_max, pair.distance, pair.r, pair.fn[k], pair.fnp[k], s, grad_s);
+      calculate_s_i1(Order, pair.distance, pair.r, pair.fn[k], pair.fnp[k], s, grad_s);
       // Each lane owns its column. Staging the projected modes here shortens
       // their register lifetimes without a cross-thread reduction.
-      __shared__ volatile double projected[Order ? size : 1][pair_block_size];
-      if (Order) {
+      __shared__ volatile double projected[size][pair_block_size];
 #pragma unroll
-        for (int m = 0; m < size; ++m) {
-          projected[m][threadIdx.x] = pair.project(grad_s + 3 * m);
-        }
+      for (int m = 0; m < size; ++m) {
+        projected[m][threadIdx.x] = pair.project(grad_s + 3 * m);
       }
-      __shared__ volatile float values[Order ? size : 1][pair_block_size];
-      if (Order) {
+      __shared__ volatile float values[size][pair_block_size];
 #pragma unroll
-        for (int m = 0; m < size; ++m) {
-          values[m][threadIdx.x] = s[m];
-        }
+      for (int m = 0; m < size; ++m) {
+        values[m][threadIdx.x] = s[m];
       }
       const int na = p.n_max_angular + 1;
       for (int n = 0; n < na; ++n) {
         double dc = 0.0;
 #pragma unroll
-        for (int l = 1; l <= (Order ? Order : MAX_L_GNEP); ++l) {
-          if (!Order && l > p.L_max) {
-            break;
-          }
+        for (int l = 1; l <= Order; ++l) {
           const int d = p.n_max_radial + 1 + (l - 1) * (p.n_max_angular + 1) + n;
           const int index = d * loss.N + i;
           double qc = 0.0, dqc = 0.0;
@@ -1068,11 +1060,9 @@ static __global__ void coefficient_gradient(
           for (int m = l * l - 1; m < l * (l + 2); ++m) {
             const int a = (n * NUM_OF_ABC + m) * loss.N + i;
             const double factor = (m == l * l - 1 ? 2.0 : 4.0) * C3B[m];
-            const float mode = Order ? values[m][threadIdx.x] : s[m];
+            const float mode = values[m][threadIdx.x];
             qc += factor * sum_s[a] * mode;
-            dqc += factor *
-                   (sum_s[a] * (Order ? projected[m][threadIdx.x] : pair.project(grad_s + 3 * m)) +
-                    direction_s[a] * mode);
+            dqc += factor * (sum_s[a] * projected[m][threadIdx.x] + direction_s[a] * mode);
           }
           dc += gradient_q[index] * qc + Fp[index] * dqc;
         }
@@ -1198,7 +1188,7 @@ static __global__ void find_pair_force(
         accumulate_f12(
           N,
           requires_grad,
-          Order ? Order : p.L_max,
+          Order,
           n,
           n_max + 1,
           distance,
@@ -1232,6 +1222,21 @@ static __global__ void find_pair_force(
   if (gridDim.y == 1) {
     v.store(i, N, Angular, virial);
   }
+}
+
+struct AngularKernels {
+  decltype(&find_pair_force<false>) force;
+  decltype(&coefficient_gradient<false>) gradient;
+};
+
+template <int... I>
+static AngularKernels angular_kernels(int order, std::integer_sequence<int, I...>)
+{
+  static const AngularKernels kernels[] = {
+    {find_pair_force<true, 0>, nullptr},
+    {find_pair_force<true, 1>, nullptr},
+    {find_pair_force<true, I + 2>, coefficient_gradient<true, I + 2>}...};
+  return kernels[order];
 }
 
 // Preserve the original FP32 summation order even when neighbors run in parallel.
@@ -1670,7 +1675,9 @@ void GNEP::find_force(
     data.neighbors.x12_angular.data(),
     data.neighbors.y12_angular.data(),
     data.neighbors.z12_angular.data()};
-  const auto angular_force = paramb.L_max == 4 ? find_pair_force<true, 4> : find_pair_force<true>;
+  const auto kernels =
+    angular_kernels(paramb.L_max, std::make_integer_sequence<int, MAX_L_GNEP - 1>{});
+  const auto angular_force = kernels.force;
   angular_force<<<dim3(grid_size, angular_groups), block_size, 0, stream>>>(
     shard.N,
     angular,
@@ -1841,9 +1848,7 @@ void GNEP::find_force(
     if (paramb.L_max > 0 && shard.max_NN_angular > 0) {
       const int blocks = grid_size * shard.max_NN_angular;
       const int slices = split_count(blocks, paramb.basis_size_angular + 1, data.sm_count);
-      // Only the default order stages projected moments in shared memory.
-      const auto kernel =
-        paramb.L_max == 4 ? coefficient_gradient<true, 4> : coefficient_gradient<true>;
+      const auto kernel = kernels.gradient;
       kernel<<<dim3(blocks, slices), block_size, 0, stream>>>(
         loss,
         angular,
